@@ -117,6 +117,7 @@ static int testsymbols(symbol *root,int level,int testlabs,int testconst);
 static void destructsymbols(symbol *root,int level);
 static constvalue *find_constval_byval(constvalue_root *table,cell val);
 static symbol *fetchlab(char *name);
+static void parse_inline_func(void);
 static void statement(int *lastindent,int allow_decl);
 static void compound(int stmt_sameline,int starttok);
 static int test(int label,int parens,int invert);
@@ -869,6 +870,8 @@ int pc_addtag(char *name)
   return tag;
 }
 
+static int inline_counter = 0;
+
 static void resetglobals(void)
 {
   /* reset the subset of global variables that is modified by the first pass */
@@ -878,6 +881,9 @@ static void resetglobals(void)
   rettype=0;            /* the type that a "return" expression should have */
   litidx=0;             /* index to literal table */
   stgidx=0;             /* index to the staging buffer */
+  inline_counter=0;
+  parent_loctab=NULL;
+  nested_curfunc=NULL;
   sc_labnum=0;          /* top value of (internal) labels */
   staging=0;            /* true if staging output */
   declared=0;           /* number of local cells declared */
@@ -1692,6 +1698,11 @@ static void parse(void)
     switch (tok) {
     case 0:
       /* ignore zero's */
+      break;
+    case t__INLINE:
+      error(10);              /* illegal function or declaration */
+      lexclr(TRUE);           /* drop the rest of the line */
+      litidx=0;               /* drop the literal queue too */
       break;
     case t__EMIT:
       emit_flags |= efGLOBAL;
@@ -3898,7 +3909,10 @@ static int newfunc(char *firstname,int firsttag,int fpublic,int fstatic,int stoc
   delete_symbols(&loctab,0,TRUE,TRUE);  /* clear local variables queue */
   assert(loctab.next==NULL);
   curfunc=NULL;
+  if (sc_status==statWRITE)
+    deferred_flush(outf);
   if (sc_status==statSKIP) {
+    deferred_flush(NULL);
     sc_status=statWRITE;
     code_idx=cidx;
     glb_declared=glbdecl;
@@ -5272,6 +5286,171 @@ SC_FUNC symbol *add_builtin_string_constant(char *name,const char *val,
   return sym;
 }
 
+static void parse_inline_func(void)
+{
+  symbol *mangled_sym, *loc_sym;
+  symbol *saved_loctab;
+  symbol *saved_parent_loctab;
+  symbol *saved_nested_curfunc;
+  symbol *saved_curfunc;
+  symbol parent_head;
+  cell save_declared;
+  int save_lastst;
+  int save_nestlevel;
+  int save_rettype;
+  int save_sc_curstates;
+  int tok, tag, argcnt;
+  cell val;
+  char *str;
+  char symbolname[sNAMEMAX + 1];
+  char mangledname[sNAMEMAX + 1];
+
+  int func_label;
+
+  if (curfunc == NULL) {
+    error(10); /* illegal function or declaration */
+    return;
+  }
+
+  tag = pc_addtag(NULL);
+  tok = lex(&val, &str);
+  if (tok != tSYMBOL) {
+    error(20, str); /* invalid symbol name */
+    return;
+  }
+  if (strlen(str) > sNAMEMAX) {
+    error(250, str, sNAMEMAX);
+    return;
+  }
+  strcpy(symbolname, str);
+
+  if (!matchtoken('(')) {
+    error(10);
+    return;
+  }
+
+  /* Check if symbol with same name already exists in current local scope */
+  if (findloc(symbolname) != NULL) {
+    error(21, symbolname); /* symbol already defined */
+    return;
+  }
+
+  /* Generate mangled global name */
+  inline_counter++;
+  sprintf(mangledname, "__i$%04x", inline_counter);
+
+  mangled_sym = fetchfunc(mangledname, tag);
+  if (mangled_sym == NULL)
+    return;
+
+  func_label = getlabel();
+  mangled_sym->addr = func_label;
+  mangled_sym->usage |= uSTOCK;
+  if (mangled_sym->capture_list != NULL) {
+    capture_item_t *item = mangled_sym->capture_list;
+    while (item != NULL) {
+      capture_item_t *next = item->next;
+      free(item);
+      item = next;
+    }
+    mangled_sym->capture_list = NULL;
+  }
+
+  /* Save parent context */
+  saved_loctab = loctab.next;
+  loctab.next = NULL;
+  saved_parent_loctab = parent_loctab;
+  memset(&parent_head, 0, sizeof(symbol));
+  parent_head.next = saved_loctab;
+  parent_head.parent = saved_parent_loctab;
+  parent_loctab = &parent_head;
+
+  saved_nested_curfunc = nested_curfunc;
+  nested_curfunc = mangled_sym;
+
+  saved_curfunc = curfunc;
+  curfunc = mangled_sym;
+
+  save_declared = declared;
+  save_lastst = lastst;
+  save_nestlevel = nestlevel;
+  save_rettype = rettype;
+  save_sc_curstates = sc_curstates;
+
+  declared = 0;
+  lastst = 0;
+  nestlevel = 0;
+  rettype = (mangled_sym->usage & uRETVALUE);
+  sc_curstates = 0;
+
+  /* Parse explicit parameters */
+  argcnt = declargs(mangled_sym, FALSE);
+
+  /* Register local symbol in parent's loctab so it can be called recursively */
+  symbol *inline_args = loctab.next;
+  loctab.next = parent_head.next;
+  loc_sym = addsym(symbolname, func_label, iFUNCTN, sLOCAL, tag, uSTOCK | uREAD | uDEFINE);
+  parent_head.next = loctab.next;
+  loctab.next = inline_args;
+  if (loc_sym != NULL) {
+    loc_sym->is_inline_func = TRUE;
+    loc_sym->mangled_sym = mangled_sym;
+    loc_sym->capture_list = mangled_sym->capture_list;
+    loc_sym->dim.arglist = mangled_sym->dim.arglist;
+    loc_sym->compound = save_nestlevel;
+  }
+
+  if (sc_status == statWRITE) {
+    deferred_capture_start();
+    begcseg();
+    setlabel(func_label);
+    mangled_sym->usage |= uDEFINE;
+    startfunc(mangled_sym->name, TRUE);
+    define_args();
+  }
+
+  /* Parse function body */
+  statement(NULL, FALSE);
+
+  if ((rettype & uRETVALUE) != 0)
+    mangled_sym->usage |= uRETVALUE;
+
+  if (sc_status == statWRITE) {
+    if (declared != 0) {
+      modstk((int)declared * sizeof(cell));
+      declared = 0;
+    }
+    if (lastst != tRETURN && lastst != tGOTO) {
+      destructsymbols(&loctab, 0);
+      ldconst(0, sPRI);
+      ffret(TRUE);
+    }
+    endfunc();
+    mangled_sym->codeaddr = code_idx;
+    deferred_capture_end();
+  }
+
+  /* Clean up local symbols of the inline function */
+  delete_symbols(&loctab, 0, TRUE, TRUE);
+  loctab.next = parent_head.next;
+
+  /* Restore parent context */
+  parent_loctab = saved_parent_loctab;
+  nested_curfunc = saved_nested_curfunc;
+  curfunc = saved_curfunc;
+  declared = save_declared;
+  lastst = save_lastst;
+  nestlevel = save_nestlevel;
+  rettype = save_rettype;
+  sc_curstates = save_sc_curstates;
+
+  if (loc_sym != NULL) {
+    loc_sym->capture_list = mangled_sym->capture_list;
+    if ((mangled_sym->usage & uRETVALUE) != 0)
+      loc_sym->usage |= uRETVALUE;
+  }
+}
+
 /*  statement           - The Statement Parser
  *
  *  This routine is called whenever the parser needs to know what statement
@@ -5401,6 +5580,9 @@ static void statement(int *lastindent,int allow_decl)
   case tENUM:
     matchtoken(tSTATIC);
     decl_enum(sLOCAL,FALSE);
+    break;
+  case t__INLINE:
+    parse_inline_func();
     break;
   case t__EMIT: {
     extern char *sc_tokens[];

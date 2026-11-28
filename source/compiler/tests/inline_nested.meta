@@ -1,0 +1,6 @@
+{
+  'test_type': 'runtime',
+  'output': """Inline nested OK
+inline_nested.amx returns 0""",
+  'should_fail': False
+}

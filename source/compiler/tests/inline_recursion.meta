@@ -1,0 +1,6 @@
+{
+  'test_type': 'runtime',
+  'output': """Inline recursion OK
+inline_recursion.amx returns 0""",
+  'should_fail': False
+}

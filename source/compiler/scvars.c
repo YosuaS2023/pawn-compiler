@@ -43,6 +43,8 @@ SC_VDEFINE constvalue_root libname_tab={ NULL, NULL};  /* library table (#pragma
 SC_VDEFINE constvalue *curlibrary=NULL;     /* current library */
 SC_VDEFINE int pc_addlibtable=TRUE;         /* is the library table added to the AMX file? */
 SC_VDEFINE symbol *curfunc;                 /* pointer to current function */
+SC_VDEFINE symbol *parent_loctab=NULL;          /* parent local symbol table when in nested inline */
+SC_VDEFINE symbol *nested_curfunc=NULL;         /* nested function currently being parsed */
 SC_VDEFINE char *inpfname;                  /* pointer to name of the file currently read from */
 SC_VDEFINE char outfname[_MAX_PATH];        /* intermediate (assembler) file name */
 SC_VDEFINE char binfname[_MAX_PATH];        /* binary file name */

@@ -446,7 +446,8 @@ static void checkfunction(value *lval)
     /* function is defined, can now check the return value (but make an
      * exception for directly recursive functions)
      */
-    if (sym!=curfunc && (sym->usage & uRETVALUE)==0 && (sym->flags & flagNAKED)==0) {
+    symbol *target = (sym->is_inline_func && sym->mangled_sym) ? sym->mangled_sym : sym;
+    if (sym!=curfunc && target!=curfunc && (target->usage & uRETVALUE)==0 && (sym->flags & flagNAKED)==0) {
       char symname[2*sNAMEMAX+16];  /* allow space for user defined operators */
       funcdisplayname(symname,sym->name);
       error(209,symname);       /* function should return a value */
@@ -2098,7 +2099,7 @@ static int nesting=0;
     return;
   }
   /* check whether this is a function that returns an array */
-  symret=finddepend(sym);
+  symret=finddepend(sym->mangled_sym ? sym->mangled_sym : sym);
   assert(symret==NULL || symret->ident==iREFARRAY);
   if (symret!=NULL) {
     int retsize;
@@ -2134,6 +2135,27 @@ static int nesting=0;
   /* run through the arguments */
   arg=sym->dim.arglist;
   assert(arg!=NULL);
+  if (sym->is_inline_func) {
+    capture_item_t *item;
+    capture_item_t *cap_list = sym->mangled_sym ? sym->mangled_sym->capture_list : sym->capture_list;
+    symbol *cap_arr[sMAXARGS];
+    int num_caps = 0;
+    int i;
+
+    for (item = cap_list; item != NULL; item = item->next) {
+      if (num_caps < sMAXARGS)
+        cap_arr[num_caps++] = item->parent_sym;
+    }
+    for (i = num_caps - 1; i >= 0; i--) {
+      symbol *cap = cap_arr[i];
+      symbol *caller_var = findloc(cap->name);
+      if (caller_var == NULL)
+        caller_var = cap;
+      address(caller_var, sPRI);
+      pushreg(sPRI);
+      nest_stkusage++;
+    }
+  }
   stgmark(sSTARTREORDER);
   memset(arglist,ARG_UNHANDLED,sizeof arglist);
   if (matchparanthesis) {
@@ -2499,11 +2521,25 @@ static int nesting=0;
     arglist[argidx]=ARG_DONE;
   } /* for */
   stgmark(sENDREORDER);         /* mark end of reversed evaluation */
+  if (sym->is_inline_func) {
+    capture_item_t *item;
+    capture_item_t *cap_list = sym->mangled_sym ? sym->mangled_sym->capture_list : sym->capture_list;
+    for (item = cap_list; item != NULL; item = item->next)
+      nargs++;
+  }
   pushval((cell)nargs*sizeof(cell));
   nest_stkusage++;
-  ffcall(sym,NULL,nargs);
-  if (sc_status!=statSKIP)
+  if (sym->is_inline_func) {
+    symbol *target_sym = sym->mangled_sym ? sym->mangled_sym : sym;
+    ffcall(target_sym, itoh((ucell)target_sym->addr), nargs);
+  } else {
+    ffcall(sym, NULL, nargs);
+  }
+  if (sc_status!=statSKIP) {
     markusage(sym,uREAD);       /* do not mark as "used" when this call itself is skipped */
+    if (sym->mangled_sym != NULL)
+      markusage(sym->mangled_sym, uREAD);
+  }
   if ((sym->usage & uNATIVE)!=0 &&sym->x.lib!=NULL)
     sym->x.lib->value += 1;     /* increment "usage count" of the library */
   modheap(-heapalloc*sizeof(cell));

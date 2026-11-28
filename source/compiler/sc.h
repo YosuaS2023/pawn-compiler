@@ -132,6 +132,13 @@ typedef struct s_constvalue_root {
  *      label           generated hexadecimal number
  *      function        offset into code segment
  */
+struct s_symbol;
+
+typedef struct s_capture_item {
+  struct s_symbol *parent_sym;
+  struct s_capture_item *next;
+} capture_item_t;
+
 typedef struct s_symbol {
   struct s_symbol *next;
   struct s_symbol *parent;  /* hierarchical types (multi-dimensional arrays) */
@@ -169,6 +176,9 @@ typedef struct s_symbol {
   struct s_symbol **refer;  /* referrer list, functions that "use" this symbol */
   int numrefers;        /* number of entries in the referrer list */
   char *documentation;  /* optional documentation string */
+  capture_item_t *capture_list; /* captured variables from parent function */
+  struct s_symbol *mangled_sym; /* for local inline function: pointer to global static func */
+  short is_inline_func;         /* TRUE if this is an __inline nested function */
 } symbol;
 
 
@@ -376,6 +386,7 @@ enum {
   tFORWARD,
   tGOTO,
   tIF,
+  t__INLINE,
   tNATIVE,
   tNEW,
   tOPERATOR,
@@ -786,6 +797,9 @@ SC_FUNC int error_suggest(int error,const char *name,const char *name2,int type,
 SC_FUNC int assemble(FILE *fout,FILE *fin);
 
 /* function prototypes in SC7.C */
+SC_FUNC void deferred_capture_start(void);
+SC_FUNC void deferred_capture_end(void);
+SC_FUNC void deferred_flush(FILE *fout);
 SC_FUNC void stgbuffer_cleanup(void);
 SC_FUNC void stgmark(char mark);
 SC_FUNC void stgwrite(const char *st);
@@ -932,6 +946,9 @@ SC_VDECL char *pc_deprecate;  /* if non-NULL, mark next declaration as deprecate
 SC_VDECL int sc_curstates;    /* ID of the current state list */
 SC_VDECL int pc_optimize;     /* (peephole) optimization level */
 SC_VDECL int pc_memflags;     /* special flags for the stack/heap usage */
+SC_VDECL symbol *parent_loctab;
+SC_VDECL symbol *nested_curfunc;
+SC_FUNC symbol *capture_parent_var(symbol *func, symbol *sym);
 SC_VDECL int pc_naked;        /* if true mark following function as naked */
 SC_VDECL int pc_compat;       /* running in compatibility mode? */
 SC_VDECL int pc_recursion;    /* enable detailed recursion report? */

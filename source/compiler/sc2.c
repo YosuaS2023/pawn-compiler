@@ -2172,7 +2172,7 @@ char *sc_tokens[] = {
          "...", "..",
          "__addressof", "assert", "*begin", "break", "case", "char", "const", "continue",
          "default", "defined", "do", "else", "__emit", "*end", "enum", "exit", "for",
-         "forward", "goto", "if", "native", "new", "operator", "public", "return", "sizeof",
+         "forward", "goto", "if", "__inline", "native", "new", "operator", "public", "return", "sizeof",
          "sleep", "state", "static", "stock", "switch", "tagof", "*then", "while",
          "#assert", "#define", "#else", "#elseif", "#emit", "#endif", "#endinput",
          "#endscript", "#error", "#file", "#if", "#include", "#line", "#pragma",
@@ -2906,6 +2906,14 @@ static void free_symbol(symbol *sym)
    * kind of the symbol
    */
   assert(sym!=NULL);
+  if (sym->is_inline_func && sym->mangled_sym != NULL) {
+    /* sym is local alias for an inline function; dim.arglist and capture_list belong to mangled_sym */
+    assert(sym->refer!=NULL);
+    free(sym->refer);
+    free(sym->documentation);
+    free(sym);
+    return;
+  }
   if (sym->ident==iFUNCTN) {
     /* run through the argument list; "default array" arguments
      * must be freed explicitly; the tag list must also be freed */
@@ -2938,6 +2946,15 @@ static void free_symbol(symbol *sym)
   assert(sym->refer!=NULL);
   free(sym->refer);
   free(sym->documentation);
+  if (sym->capture_list!=NULL) {
+    capture_item_t *item = sym->capture_list;
+    while (item!=NULL) {
+      capture_item_t *next = item->next;
+      free(item);
+      item = next;
+    }
+    sym->capture_list=NULL;
+  }
   if (sym->vclass==sGLOBAL)
     symbol_cache_remove(sym);
   free(sym);
@@ -3203,6 +3220,67 @@ SC_FUNC symbol *findglb(const char *name,int filter)
   return sym;
 }
 
+SC_FUNC symbol *capture_parent_var(symbol *func, symbol *sym)
+{
+  capture_item_t *item;
+  symbol *alias;
+  int arg_offset;
+  arginfo *arg;
+  int argcount;
+
+  assert(func != NULL);
+  assert(sym != NULL);
+
+  /* Check if already in loctab */
+  alias = find_symbol(&loctab, sym->name, -1, -1, NULL);
+  if (alias != NULL)
+    return alias;
+
+  /* Count existing arguments to determine stack offset for new parameter */
+  /* Parameters in Pawn: [FRM + 12] = arg 0, [FRM + 16] = arg 1, ... */
+  argcount = 0;
+  if (func->dim.arglist != NULL) {
+    for (arg = func->dim.arglist; arg->ident != 0; arg++)
+      argcount++;
+  }
+  for (item = func->capture_list; item != NULL; item = item->next)
+    argcount++;
+
+  arg_offset = (argcount + 3) * (int)sizeof(cell);
+
+  /* Add to capture_list if not already present */
+  for (item = func->capture_list; item != NULL; item = item->next) {
+    if (item->parent_sym == sym)
+      break;
+  }
+  if (item == NULL) {
+    item = (capture_item_t *)malloc(sizeof(capture_item_t));
+    if (item == NULL) {
+      error(103);
+      return sym;
+    }
+    item->parent_sym = sym;
+    item->next = NULL;
+    if (func->capture_list == NULL) {
+      func->capture_list = item;
+    } else {
+      capture_item_t *last = func->capture_list;
+      while (last->next != NULL)
+        last = last->next;
+      last->next = item;
+    }
+  }
+
+  /* Insert alias into loctab */
+  alias = addsym(sym->name, arg_offset,
+                 (sym->ident == iARRAY || sym->ident == iREFARRAY) ? iREFARRAY : iREFERENCE,
+                 sLOCAL, sym->tag, uSTOCK | uREAD | uWRITTEN | uDEFINE);
+  if (alias != NULL) {
+    alias->dim = sym->dim;
+  }
+  return alias;
+}
+
 /*  findloc
  *
  *  Returns a pointer to the local symbol (if found) or NULL (if not found).
@@ -3210,7 +3288,23 @@ SC_FUNC symbol *findglb(const char *name,int filter)
  */
 SC_FUNC symbol *findloc(const char *name)
 {
-  return find_symbol(&loctab,name,-1,-1,NULL);
+  symbol *sym = find_symbol(&loctab,name,-1,-1,NULL);
+  if (sym==NULL && parent_loctab!=NULL) {
+    symbol *ploc = parent_loctab;
+    while (ploc != NULL && sym == NULL) {
+      sym = find_symbol(ploc,name,-1,-1,NULL);
+      if (sym != NULL)
+        break;
+      ploc = ploc->parent;
+    }
+    if (sym!=NULL && sym->vclass==sLOCAL && nested_curfunc!=NULL) {
+      /* Variable captured from parent function! */
+      if (sym->ident != iFUNCTN) {
+        sym = capture_parent_var(nested_curfunc, sym);
+      }
+    }
+  }
+  return sym;
 }
 
 SC_FUNC symbol *findconst(const char *name,int *cmptag)

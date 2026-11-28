@@ -1340,8 +1340,90 @@ static int rebuffer(char *str)
   return TRUE;
 }
 
+#define MAX_DEFERRED_DEPTH 32
+
+typedef struct {
+  char *buf;
+  size_t len;
+  size_t max;
+} deferred_buf_t;
+
+static deferred_buf_t deferred_stack[MAX_DEFERRED_DEPTH];
+static int deferred_depth = 0;
+
+static char *completed_code_buf = NULL;
+static size_t completed_code_len = 0;
+static size_t completed_code_max = 0;
+
+static void completed_append(const char *str, size_t len)
+{
+  if (completed_code_len + len + 1 > completed_code_max) {
+    size_t new_max = (completed_code_max == 0) ? 2048 : completed_code_max * 2;
+    while (completed_code_len + len + 1 > new_max)
+      new_max *= 2;
+    completed_code_buf = (char *)realloc(completed_code_buf, new_max);
+    completed_code_max = new_max;
+  }
+  memcpy(completed_code_buf + completed_code_len, str, len + 1);
+  completed_code_len += len;
+}
+
+SC_FUNC void deferred_capture_start(void)
+{
+  if (deferred_depth + 1 < MAX_DEFERRED_DEPTH) {
+    deferred_depth++;
+    deferred_stack[deferred_depth].buf = NULL;
+    deferred_stack[deferred_depth].len = 0;
+    deferred_stack[deferred_depth].max = 0;
+  }
+}
+
+SC_FUNC void deferred_capture_end(void)
+{
+  if (deferred_depth > 0) {
+    if (deferred_stack[deferred_depth].buf != NULL && deferred_stack[deferred_depth].len > 0) {
+      completed_append(deferred_stack[deferred_depth].buf, deferred_stack[deferred_depth].len);
+      free(deferred_stack[deferred_depth].buf);
+    }
+    deferred_stack[deferred_depth].buf = NULL;
+    deferred_stack[deferred_depth].len = 0;
+    deferred_stack[deferred_depth].max = 0;
+    deferred_depth--;
+  }
+}
+
+SC_FUNC void deferred_flush(FILE *fout)
+{
+  if (completed_code_buf != NULL && completed_code_len > 0) {
+    if (sc_status == statWRITE && fout != NULL) {
+      pc_writeasm(fout, "\nCODE 0\n");
+      pc_writeasm(fout, completed_code_buf);
+      curseg = sIN_CSEG;
+    }
+    free(completed_code_buf);
+    completed_code_buf = NULL;
+    completed_code_len = 0;
+    completed_code_max = 0;
+  }
+  deferred_depth = 0;
+}
+
 static int filewrite(char *str)
 {
+  if (deferred_depth > 0 && str != NULL) {
+    size_t len = strlen(str);
+    deferred_buf_t *cur = &deferred_stack[deferred_depth];
+    if (cur->len + len + 1 > cur->max) {
+      size_t new_max = (cur->max == 0) ? 2048 : cur->max * 2;
+      while (cur->len + len + 1 > new_max)
+        new_max *= 2;
+      cur->buf = (char *)realloc(cur->buf, new_max);
+      cur->max = new_max;
+    }
+    memcpy(cur->buf + cur->len, str, len + 1);
+    cur->len += len;
+    return TRUE;
+  }
   if (sc_status==statWRITE)
     return pc_writeasm(outf,str);
   return TRUE;
