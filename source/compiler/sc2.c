@@ -206,6 +206,302 @@ static char extensions[][6] = { "", ".inc", ".p", ".pawn" };
   return TRUE;
 }
 
+static const char slice_runtime_src[] =
+  "static stock __rt_heap[65536];\n"
+  "static stock __rt_heap_init = 0;\n"
+  "stock __rt_heap_base() {\n"
+  "  __emit {\n"
+  "    const.pri __rt_heap\n"
+  "    retn\n"
+  "  }\n"
+  "  return 0;\n"
+  "}\n"
+  "stock __rt_mem_get(addr) {\n"
+  "  __emit {\n"
+  "    load.s.pri addr\n"
+  "    load.i\n"
+  "    retn\n"
+  "  }\n"
+  "  return 0;\n"
+  "}\n"
+  "stock __rt_mem_set(addr, val) {\n"
+  "  __emit {\n"
+  "    load.s.pri val\n"
+  "    load.s.alt addr\n"
+  "    stor.i\n"
+  "  }\n"
+  "}\n"
+  "stock __rt_bounds_err() {\n"
+  "  __emit {\n"
+  "    const.pri 1\n"
+  "    bounds 0\n"
+  "  }\n"
+  "}\n"
+  "stock __rt_heap_alloc(cells) {\n"
+  "  if (cells <= 0) cells = 1;\n"
+  "  if (__rt_heap_init == 0) {\n"
+  "    __rt_heap[0] = -(sizeof(__rt_heap));\n"
+  "    __rt_heap_init = 1;\n"
+  "  }\n"
+  "  new need = cells + 1;\n"
+  "  new idx = 0;\n"
+  "  new _total = sizeof(__rt_heap);\n"
+  "  while (idx < _total) {\n"
+  "    new blk = __rt_heap[idx];\n"
+  "    if (blk < 0) {\n"
+  "      new avail = -blk;\n"
+  "      while (idx + avail < _total && __rt_heap[idx + avail] < 0) {\n"
+  "        avail += -__rt_heap[idx + avail];\n"
+  "        __rt_heap[idx] = -avail;\n"
+  "      }\n"
+  "      if (avail >= need) {\n"
+  "        if (avail - need >= 2) {\n"
+  "          __rt_heap[idx] = need;\n"
+  "          __rt_heap[idx + need] = -(avail - need);\n"
+  "        } else {\n"
+  "          __rt_heap[idx] = avail;\n"
+  "        }\n"
+  "        for (new i = 1; i <= cells; i++) {\n"
+  "          __rt_heap[idx + i] = 0;\n"
+  "        }\n"
+  "        return __rt_heap_base() + (idx + 1) * (cellbits / 8);\n"
+  "      }\n"
+  "      idx += avail;\n"
+  "    } else {\n"
+  "      if (blk == 0) break;\n"
+  "      idx += blk;\n"
+  "    }\n"
+  "  }\n"
+  "  __rt_bounds_err();\n"
+  "  return 0;\n"
+  "}\n"
+  "stock __rt_heap_free(ptr) {\n"
+  "  if (ptr == 0) return;\n"
+  "  new cb = cellbits / 8;\n"
+  "  new idx = (ptr - __rt_heap_base()) / cb - 1;\n"
+  "  if (idx >= 0 && idx < sizeof(__rt_heap) && __rt_heap[idx] > 0) {\n"
+  "    __rt_heap[idx] = -__rt_heap[idx];\n"
+  "  }\n"
+  "}\n"
+  "stock __slice_make(len, cap) {\n"
+  "  if (len < 0 || cap < len) {\n"
+  "    __rt_bounds_err();\n"
+  "    return 0;\n"
+  "  }\n"
+  "  new cb = cellbits / 8;\n"
+  "  new hdr = __rt_heap_alloc(3);\n"
+  "  if (cap == 0) {\n"
+  "    __rt_mem_set(hdr, 0);\n"
+  "    __rt_mem_set(hdr + cb, 0);\n"
+  "    __rt_mem_set(hdr + cb * 2, 0);\n"
+  "    return hdr;\n"
+  "  }\n"
+  "  new data = __rt_heap_alloc(cap);\n"
+  "  __rt_mem_set(hdr, data);\n"
+  "  __rt_mem_set(hdr + cb, len);\n"
+  "  __rt_mem_set(hdr + cb * 2, cap);\n"
+  "  return hdr;\n"
+  "}\n"
+  "stock __slice_make1(len) {\n"
+  "  return __slice_make(len, len);\n"
+  "}\n"
+  "stock __slice_make2(cap, len) {\n"
+  "  return __slice_make(len, cap);\n"
+  "}\n"
+  "stock __slice_len(s) {\n"
+  "  if (s == 0) return 0;\n"
+  "  return __rt_mem_get(s + (cellbits / 8));\n"
+  "}\n"
+  "stock __slice_cap(s) {\n"
+  "  if (s == 0) return 0;\n"
+  "  return __rt_mem_get(s + (cellbits / 8) * 2);\n"
+  "}\n"
+  "stock __slice_idx(idx, s) {\n"
+  "  if (s == 0 || idx < 0) {\n"
+  "    __rt_bounds_err();\n"
+  "    return 0;\n"
+  "  }\n"
+  "  new cb = cellbits / 8;\n"
+  "  new slen = __rt_mem_get(s + cb);\n"
+  "  if (idx >= slen) {\n"
+  "    __rt_bounds_err();\n"
+  "    return 0;\n"
+  "  }\n"
+  "  return __rt_mem_get(s) + idx * cb;\n"
+  "}\n"
+  "stock __slice_sub(high, low, s) {\n"
+  "  if (s == 0) {\n"
+  "    if (low == 0 && high == 0) return 0;\n"
+  "    __rt_bounds_err();\n"
+  "    return 0;\n"
+  "  }\n"
+  "  new cb = cellbits / 8;\n"
+  "  new odata = __rt_mem_get(s);\n"
+  "  new ocap = __rt_mem_get(s + cb * 2);\n"
+  "  if (low < 0 || high < low || high > ocap) {\n"
+  "    __rt_bounds_err();\n"
+  "    return 0;\n"
+  "  }\n"
+  "  new hdr = __rt_heap_alloc(3);\n"
+  "  __rt_mem_set(hdr, odata + low * cb);\n"
+  "  __rt_mem_set(hdr + cb, high - low);\n"
+  "  __rt_mem_set(hdr + cb * 2, ocap - low);\n"
+  "  return hdr;\n"
+  "}\n"
+  "stock __slice_sub_end(low, s) {\n"
+  "  if (s == 0) {\n"
+  "    if (low == 0) return 0;\n"
+  "    __rt_bounds_err();\n"
+  "    return 0;\n"
+  "  }\n"
+  "  new cb = cellbits / 8;\n"
+  "  new odata = __rt_mem_get(s);\n"
+  "  new olen = __rt_mem_get(s + cb);\n"
+  "  new ocap = __rt_mem_get(s + cb * 2);\n"
+  "  if (low < 0 || low > olen) {\n"
+  "    __rt_bounds_err();\n"
+  "    return 0;\n"
+  "  }\n"
+  "  new hdr = __rt_heap_alloc(3);\n"
+  "  __rt_mem_set(hdr, odata + low * cb);\n"
+  "  __rt_mem_set(hdr + cb, olen - low);\n"
+  "  __rt_mem_set(hdr + cb * 2, ocap - low);\n"
+  "  return hdr;\n"
+  "}\n"
+  "stock __slice_append_rev(count, ...) {\n"
+  "  new cb = cellbits / 8;\n"
+  "  new argbase = 0;\n"
+  "  __emit {\n"
+  "    addr.pri count\n"
+  "    stor.s.pri argbase\n"
+  "  }\n"
+  "  new s = __rt_mem_get(argbase + (count + 1) * cb);\n"
+  "  new odata = 0;\n"
+  "  new olen = 0;\n"
+  "  new ocap = 0;\n"
+  "  if (s != 0) {\n"
+  "    odata = __rt_mem_get(s);\n"
+  "    olen = __rt_mem_get(s + cb);\n"
+  "    ocap = __rt_mem_get(s + cb * 2);\n"
+  "  }\n"
+  "  new nlen = olen + count;\n"
+  "  new ndata = odata;\n"
+  "  new ncap = ocap;\n"
+  "  if (nlen > ocap) {\n"
+  "    ncap = (ocap < 4) ? 4 : (ocap * 2);\n"
+  "    while (ncap < nlen) ncap *= 2;\n"
+  "    ndata = __rt_heap_alloc(ncap);\n"
+  "    for (new i = 0; i < olen; i++) {\n"
+  "      __rt_mem_set(ndata + i * cb, __rt_mem_get(odata + i * cb));\n"
+  "    }\n"
+  "  }\n"
+  "  for (new i = 0; i < count; i++) {\n"
+  "    __rt_mem_set(ndata + (olen + i) * cb, __rt_mem_get(argbase + (count - i) * cb));\n"
+  "  }\n"
+  "  new hdr = __rt_heap_alloc(3);\n"
+  "  __rt_mem_set(hdr, ndata);\n"
+  "  __rt_mem_set(hdr + cb, nlen);\n"
+  "  __rt_mem_set(hdr + cb * 2, ncap);\n"
+  "  return hdr;\n"
+  "}\n"
+  "stock __slice_lit_rev(count, ...) {\n"
+  "  if (count <= 0) return 0;\n"
+  "  new cb = cellbits / 8;\n"
+  "  new argbase = 0;\n"
+  "  __emit {\n"
+  "    addr.pri count\n"
+  "    stor.s.pri argbase\n"
+  "  }\n"
+  "  new ndata = __rt_heap_alloc(count);\n"
+  "  for (new i = 0; i < count; i++) {\n"
+  "    __rt_mem_set(ndata + i * cb, __rt_mem_get(argbase + (count - i) * cb));\n"
+  "  }\n"
+  "  new hdr = __rt_heap_alloc(3);\n"
+  "  __rt_mem_set(hdr, ndata);\n"
+  "  __rt_mem_set(hdr + cb, count);\n"
+  "  __rt_mem_set(hdr + cb * 2, count);\n"
+  "  return hdr;\n"
+  "}\n"
+  "stock __slice_copy(src, dst) {\n"
+  "  if (src == 0 || dst == 0) return 0;\n"
+  "  new cb = cellbits / 8;\n"
+  "  new slen = __rt_mem_get(src + cb);\n"
+  "  new dlen = __rt_mem_get(dst + cb);\n"
+  "  new n = (slen < dlen) ? slen : dlen;\n"
+  "  if (n <= 0) return 0;\n"
+  "  new sdata = __rt_mem_get(src);\n"
+  "  new ddata = __rt_mem_get(dst);\n"
+  "  if (ddata <= sdata) {\n"
+  "    for (new i = 0; i < n; i++) {\n"
+  "      __rt_mem_set(ddata + i * cb, __rt_mem_get(sdata + i * cb));\n"
+  "    }\n"
+  "  } else {\n"
+  "    for (new i = n - 1; i >= 0; i--) {\n"
+  "      __rt_mem_set(ddata + i * cb, __rt_mem_get(sdata + i * cb));\n"
+  "    }\n"
+  "  }\n"
+  "  return n;\n"
+  "}\n";
+
+static const char *slice_rt_pos = NULL;
+static int slice_rt_sentinel = 0;
+
+SC_FUNC int is_slice_runtime_file(void *f)
+{
+  return f == (void *)&slice_rt_sentinel;
+}
+
+static int slice_rt_eof(void)
+{
+  return slice_rt_pos == NULL || *slice_rt_pos == '\0';
+}
+
+SC_FUNC char *read_slice_runtime_line(unsigned char *line, int num)
+{
+  int i = 0;
+  if (slice_rt_pos == NULL || *slice_rt_pos == '\0')
+    return NULL;
+  while (i < num - 1 && *slice_rt_pos != '\0') {
+    char c = *slice_rt_pos++;
+    line[i++] = (unsigned char)c;
+    if (c == '\n')
+      break;
+  }
+  line[i] = '\0';
+  return (char *)line;
+}
+
+SC_FUNC int plunge_slice_runtime(void)
+{
+  char *name = (char *)malloc(20);
+  if (name == NULL)
+    error(103);
+  strcpy(name, "<slice_runtime>");
+  PUSHSTK_P(inpf);
+  PUSHSTK_P(inpfname);
+  PUSHSTK_P(curlibrary);
+  PUSHSTK_I(iflevel);
+  assert(!SKIPPING);
+  assert(skiplevel==iflevel);
+  PUSHSTK_I(sc_is_utf8);
+  PUSHSTK_I(icomment);
+  PUSHSTK_I(fcurrent);
+  PUSHSTK_I(fline);
+  inpfname = name;
+  inpf = (FILE *)&slice_rt_sentinel;
+  slice_rt_pos = slice_runtime_src;
+  fnumber++;
+  fline = 0;
+  fcurrent = fnumber;
+  icomment = 0;
+  insert_dbgfile(inpfname);
+  setfiledirect(inpfname);
+  setfileconst(inpfname);
+  listline = -1;
+  sc_is_utf8 = FALSE;
+  return TRUE;
+}
+
 SC_FUNC int plungefile(char *name,int try_currentpath,int try_includepaths)
 {
   char dirsep=
@@ -358,10 +654,10 @@ static void readline(unsigned char *line)
   num=sLINEMAX;
   cont=FALSE;
   do {
-    if (inpf==NULL || pc_eofsrc(inpf)) {
+    if (inpf==NULL || (is_slice_runtime_file(inpf) ? slice_rt_eof() : pc_eofsrc(inpf))) {
       if (cont)
         error(49);        /* invalid line continuation */
-      if (inpf!=NULL && inpf!=inpf_org)
+      if (inpf!=NULL && inpf!=inpf_org && !is_slice_runtime_file(inpf))
         pc_closesrc(inpf);
       i=POPSTK_I();
       if (i==-1) {        /* All's done; popstk() returns "stack is empty" */
@@ -393,7 +689,7 @@ static void readline(unsigned char *line)
       listline=-1;              /* force a #line directive when changing the file */
     } /* if */
 
-    if (pc_readsrc(inpf,line,num)==NULL) {
+    if ((is_slice_runtime_file(inpf) ? read_slice_runtime_line(line,num) : pc_readsrc(inpf,line,num))==NULL) {
       *line='\0';     /* delete line */
       cont=FALSE;
     } else {
@@ -407,7 +703,7 @@ static void readline(unsigned char *line)
       } /* if */
       cont=FALSE;
       /* check whether a full line was read */
-      if (strchr((char*)line,'\n')==NULL && !pc_eofsrc(inpf))
+      if (strchr((char*)line,'\n')==NULL && !(is_slice_runtime_file(inpf) ? slice_rt_eof() : pc_eofsrc(inpf)))
         error(75);      /* line too long */
       /* check if the next line must be concatenated to this line */
       if ((ptr=(unsigned char*)strchr((char*)line,'\n'))==NULL)
@@ -1360,7 +1656,7 @@ static int command(void)
     if (!SKIPPING) {
       check_empty(lptr);
       assert(inpf!=NULL);
-      if (inpf!=inpf_org)
+      if (inpf!=inpf_org && !is_slice_runtime_file(inpf))
         pc_closesrc(inpf);
       inpf=NULL;
     } /* if */

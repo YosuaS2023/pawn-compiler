@@ -85,6 +85,8 @@ static void setcaption(void);
 static void about(void);
 static void setconstants(void);
 static void setstringconstants(void);
+static int sc_pending_slice = FALSE;
+
 static void parse(void);
 static void dumplits(void);
 static void dumpzero(int count);
@@ -578,6 +580,7 @@ int pc_compile(int argc, char *argv[])
   sc_status=statFIRST;
   /* do the first pass through the file (or possibly two or more "first passes") */
   sc_parsenum=0;
+  sc_need_slice_rt=FALSE;
   inpfmark=pc_getpossrc(inpf_org);
   do {
     /* reset "defined" flag of all functions and global variables */
@@ -610,11 +613,16 @@ int pc_compile(int argc, char *argv[])
           error(100,incfname);          /* cannot read from ... (fatal error) */
       } /* if */
     } /* if */
+    sc_slice_rt_injected=sc_need_slice_rt;
+    if (sc_need_slice_rt)
+      plunge_slice_runtime();
     preprocess();                       /* fetch first line */
     sc_namespace[0]='\0';
     sc_namespace_depth=0;
     sc_using_ns_count=0;
     parse();                            /* process all input */
+    if (sc_need_slice_rt && !sc_slice_rt_injected)
+      sc_reparse=TRUE;
     sc_parsenum++;
   } while (sc_reparse);
 
@@ -700,6 +708,9 @@ int pc_compile(int argc, char *argv[])
     else
       plungequalifiedfile(incfname);    /* parse implicit include file (again) */
   } /* if */
+  sc_slice_rt_injected=sc_need_slice_rt;
+  if (sc_need_slice_rt)
+    plunge_slice_runtime();
   preprocess();                         /* fetch first line */
   sc_namespace[0]='\0';
   sc_namespace_depth=0;
@@ -717,7 +728,8 @@ int pc_compile(int argc, char *argv[])
 
 cleanup:
   if (inpf!=NULL) {             /* main source file is not closed, do it now */
-    pc_closesrc(inpf);
+    if (!is_slice_runtime_file(inpf))
+      pc_closesrc(inpf);
     inpf=NULL;
   }
   /* write the binary file (the file is already open) */
@@ -1774,6 +1786,7 @@ static void parse(void)
     case tLABEL:
     case tSYMBOL:
     case tOPERATOR:
+    case '[':
       lexpush();
       if (!newfunc(NULL,-1,FALSE,FALSE,FALSE)) {
         error(10);              /* illegal function or declaration */
@@ -2035,6 +2048,14 @@ static void declfuncvar(int fpublic,int fstatic,int fstock,int fconst)
   int invalidfunc;
 
   tag=pc_addtag(NULL);
+  sc_pending_slice=FALSE;
+  if (matchtoken('[')) {
+    needtoken(']');
+    sc_pending_slice=TRUE;
+    sc_need_slice_rt=TRUE;
+    if (tag==0)
+      tag=pc_addtag(NULL);
+  } /* if */
   tok=lex(&val,&str);
   /* if we arrived here, this may not be a declaration of a native function
    * or variable
@@ -2080,7 +2101,7 @@ static void declfuncvar(int fpublic,int fstatic,int fstock,int fconst)
  */
 static void declglb(char *firstname,int firsttag,int fpublic,int fstatic,int fstock,int fconst)
 {
-  int ident,tag,ispublic;
+  int ident,tag,ispublic,is_slice;
   int idxtag[sDIMEN_MAX];
   char name[sNAMEMAX+1];
   cell val,size,cidx;
@@ -2107,9 +2128,19 @@ static void declglb(char *firstname,int firsttag,int fpublic,int fstatic,int fst
       assert(strlen(firstname)<=sNAMEMAX);
       strcpy(name,firstname);           /* save symbol name */
       tag=firsttag;
+      is_slice=sc_pending_slice;
+      sc_pending_slice=FALSE;
       firstname=NULL;
     } else {
+      is_slice=FALSE;
       tag=pc_addtag(NULL);
+      if (matchtoken('[')) {
+        needtoken(']');
+        is_slice=TRUE;
+        sc_need_slice_rt=TRUE;
+        if (tag==0)
+          tag=pc_addtag(NULL);
+      } /* if */
       if (lex(&val,&str)!=tSYMBOL)      /* read in (new) token */
         error_suggest(20,str,NULL,estSYMBOL,esfFUNCTION);   /* invalid symbol name */
       assert(strlen(str)<=sNAMEMAX);
@@ -2310,6 +2341,8 @@ static void declglb(char *firstname,int firsttag,int fpublic,int fstatic,int fst
       sym->usage|=uDEFINE;
     } /* if */
     assert(sym!=NULL);
+    if (is_slice)
+      sym->flags|=flagSLICE;
     sc_curstates=0;
     if (ispublic)
       sym->usage|=uPUBLIC;
@@ -2342,7 +2375,7 @@ static void declglb(char *firstname,int firsttag,int fpublic,int fstatic,int fst
  */
 static int declloc(int fstatic)
 {
-  int ident,tag;
+  int ident,tag,is_slice;
   int idxtag[sDIMEN_MAX];
   char name[sNAMEMAX+1];
   symbol *sym;
@@ -2361,7 +2394,15 @@ static int declloc(int fstatic)
     ident=iVARIABLE;
     size=1;
     numdim=0;                           /* no dimensions */
+    is_slice=FALSE;
     tag=pc_addtag(NULL);
+    if (matchtoken('[')) {
+      needtoken(']');
+      is_slice=TRUE;
+      sc_need_slice_rt=TRUE;
+      if (tag==0)
+        tag=pc_addtag(NULL);
+    } /* if */
     if (!needtoken(tSYMBOL)) {
       lexclr(TRUE);                     /* drop the rest of the line... */
       return 0;                         /* ...and quit */
@@ -2438,6 +2479,8 @@ static int declloc(int fstatic)
     /* now that we have reserved memory for the variable, we can proceed
      * to initialize it */
     assert(sym!=NULL);          /* we declared it, it must be there */
+    if (is_slice)
+      sym->flags|=flagSLICE;
     if (fconst)
       sym->usage|=uCONST;
     if (!fstatic) {             /* static variables already initialized */
@@ -3794,6 +3837,7 @@ static int newfunc(char *firstname,int firsttag,int fpublic,int fstatic,int stoc
 {
   symbol *sym,*lvar,*depend;
   int argcnt,tok,tag,funcline,i;
+  int is_slice_ret=FALSE;
   int opertok,opererror;
   char symbolname[sNAMEMAX+1];
   char *str;
@@ -3814,8 +3858,17 @@ static int newfunc(char *firstname,int firsttag,int fpublic,int fstatic,int stoc
     assert(strlen(firstname)<=sNAMEMAX);
     strcpy(symbolname,firstname);       /* save symbol name */
     tag=firsttag;
+    is_slice_ret=sc_pending_slice;
+    sc_pending_slice=FALSE;
   } else {
     tag= (firsttag>=0) ? firsttag : pc_addtag(NULL);
+    if (matchtoken('[')) {
+      needtoken(']');
+      is_slice_ret=TRUE;
+      sc_need_slice_rt=TRUE;
+      if (tag==0)
+        tag=pc_addtag(NULL);
+    } /* if */
     tok=lex(&val,&str);
     assert(!fpublic);
     if (tok==tNATIVE || (tok==tPUBLIC && stock))
@@ -3849,6 +3902,8 @@ static int newfunc(char *firstname,int firsttag,int fpublic,int fstatic,int stoc
   sym=fetchfunc(symbolname,tag);/* get a pointer to the function entry */
   if (sym==NULL || (sym->usage & uNATIVE)!=0)
     return TRUE;                /* it was recognized as a function declaration, but not as a valid one */
+  if (is_slice_ret)
+    sym->flags|=flagSLICE;
   if (fpublic)
     sym->usage|=uPUBLIC;
   if (fstatic)
@@ -4017,6 +4072,8 @@ static int argcompare(arginfo *a1,arginfo *a2)
     result= a1->usage==a2->usage;           /* "const" flag */
   if (result)
     result= a1->numtags==a2->numtags;       /* tags (number and names) */
+  if (result)
+    result= a1->is_slice==a2->is_slice;     /* slice flag */
   for (i=0; result && i<a1->numtags; i++)
     result= a1->tags[i]==a2->tags[i];
   if (result)
@@ -4065,7 +4122,7 @@ static int declargs(symbol *sym,int chkshadow)
   cell val;
   arginfo arg, *arglist;
   char name[sNAMEMAX+1];
-  int ident,fpublic,fconst;
+  int ident,fpublic,fconst,is_slice;
   int idx;
 
   /* if the function is already defined earlier, get the number of arguments
@@ -4079,6 +4136,7 @@ static int declargs(symbol *sym,int chkshadow)
   ident=iVARIABLE;
   numtags=0;
   fconst=FALSE;
+  is_slice=FALSE;
   fpublic= (sym->usage & uPUBLIC)!=0;
   /* the '(' parantheses has already been parsed */
   if (!matchtoken(')')){
@@ -4123,6 +4181,11 @@ static int declargs(symbol *sym,int chkshadow)
         needtoken(':');
         tok=tLABEL;     /* for outer loop: flag that we have seen a tagname */
         break;
+      case '[':
+        needtoken(']');
+        is_slice=TRUE;
+        sc_need_slice_rt=TRUE;
+        break;
       case tSYMBOL:
         if (argcnt>=sMAXARGS)
           error(45);                    /* too many function arguments */
@@ -4131,6 +4194,7 @@ static int declargs(symbol *sym,int chkshadow)
           error(56,name);               /* function arguments cannot be public */
         if (numtags==0)
           tags[numtags++]=0;            /* default tag */
+        sc_pending_slice=is_slice;
         /* Stack layout:
          *   base + 0*sizeof(cell)  == previous "base"
          *   base + 1*sizeof(cell)  == function return address
@@ -4165,6 +4229,7 @@ static int declargs(symbol *sym,int chkshadow)
         ident=iVARIABLE;
         numtags=0;
         fconst=FALSE;
+        is_slice=FALSE;
         break;
       case tELLIPS:
         if (ident!=iVARIABLE)
@@ -4198,7 +4263,7 @@ static int declargs(symbol *sym,int chkshadow)
       default:
         error(10);                      /* illegal function or declaration */
       } /* switch */
-    } while (tok=='&' || tok==tLABEL || tok==tCONST
+    } while (tok=='&' || tok==tLABEL || tok==tCONST || tok=='['
              || (tok!=tELLIPS && matchtoken(','))); /* more? */
     /* if the next token is not ",", it should be ")" */
     needtoken(')');
@@ -4266,7 +4331,9 @@ static void doarg(char *name,int ident,int offset,int tags[],int numtags,
   arg->defvalue.val=0;          /* clear */
   arg->defvalue_tag=0;
   arg->numdim=0;
-  if (matchtoken('[')) {
+  arg->is_slice=(char)sc_pending_slice;
+  sc_pending_slice=FALSE;
+  if (!arg->is_slice && matchtoken('[')) {
     if (ident==iREFERENCE)
       error(67,name);           /* illegal declaration ("&name[]" is unsupported) */
     do {
@@ -4365,6 +4432,8 @@ static void doarg(char *name,int ident,int offset,int tags[],int numtags,
     assert(numtags>0);
     argsym=addvariable(name,offset,ident,sLOCAL,tags[0],
                        arg->dim,arg->numdim,arg->idxtag,0);
+    if (arg->is_slice)
+      argsym->flags|=flagSLICE;
     if (fpublic) {
       argsym->usage|=uREAD;     /* arguments of public functions are always "used" */
       if(argsym->ident==iREFARRAY || argsym->ident==iREFERENCE)

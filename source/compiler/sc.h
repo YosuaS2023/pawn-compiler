@@ -106,6 +106,7 @@ typedef struct s_arginfo {  /* function argument info */
     } array;
   } defvalue;           /* default value, or pointer to default array */
   int defvalue_tag;     /* tag of the default value */
+  char is_slice;        /* TRUE if this argument is a Go-style slice */
 } arginfo;
 
 /*  Equate table, tagname table, library table */
@@ -258,6 +259,7 @@ typedef struct s_symbol {
 #define flagDEPRECATED 0x01  /* symbol is deprecated (avoid use) */
 #define flagNAKED     0x10  /* function is naked */
 #define flagPREDEF    0x20  /* symbol is pre-defined; successor of uPREDEF */
+#define flagSLICE     0x40  /* symbol is a Go-style slice */
 
 #define uTAGOF    0x40  /* set in the "hasdefault" field of the arginfo struct */
 #define uSIZEOF   0x80  /* set in the "hasdefault" field of the arginfo struct */
@@ -281,6 +283,7 @@ typedef struct s_value {
                          * iEXPRESSION or iREFERENCE */
   char boolresult;      /* boolean result for relational operators */
   cell *arrayidx;       /* last used array indices, for checking self assignment */
+  char is_slice;        /* TRUE if expression is a Go-style slice */
 } value;
 
 /*  "while" statement queue (also used for "for" and "do - while" loops) */
@@ -985,6 +988,11 @@ SC_VDECL jmp_buf errbuf;      /* target of longjmp() on a fatal error */
 #define efGLOBAL        4
 SC_VDECL int emit_flags;
 SC_VDECL int emit_stgbuf_idx;
+SC_VDECL int sc_need_slice_rt;
+SC_VDECL int sc_slice_rt_injected;
+SC_FUNC int plunge_slice_runtime(void);
+SC_FUNC int is_slice_runtime_file(void *f);
+SC_FUNC char *read_slice_runtime_line(unsigned char *line, int num);
 
 #if !defined SC_LIGHT
   SC_VDECL int sc_makereport; /* generate a cross-reference report */

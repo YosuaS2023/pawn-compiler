@@ -1,0 +1,6 @@
+{
+  'test_type': 'runtime',
+  'output': """Slice basic OK
+slice_basic.amx returns 0""",
+  'should_fail': False
+}
