@@ -362,8 +362,9 @@ enum {
   tDEC,   /* -- */
   tELLIPS,  /* ... */
   tDBLDOT,  /* .. */
+  tDBLCOLON, /* :: */
 
-  tMIDDLE = tDBLDOT, /* value of last multi-character operator */
+  tMIDDLE = tDBLCOLON, /* value of last multi-character operator */
 
   /* reserved words (statements) */
   t__ADDRESSOF,
@@ -387,6 +388,7 @@ enum {
   tGOTO,
   tIF,
   t__INLINE,
+  tNAMESPACE,
   tNATIVE,
   tNEW,
   tOPERATOR,
@@ -400,6 +402,7 @@ enum {
   tSWITCH,
   tTAGOF,
   tTHEN,
+  tUSING,
   tWHILE,
 
   /* compiler directives */
@@ -949,6 +952,16 @@ SC_VDECL int pc_memflags;     /* special flags for the stack/heap usage */
 SC_VDECL symbol *parent_loctab;
 SC_VDECL symbol *nested_curfunc;
 SC_FUNC symbol *capture_parent_var(symbol *func, symbol *sym);
+
+#define sMAX_NS_DEPTH 16
+#define sMAX_USING_NS 16
+SC_VDECL char sc_namespace[sNAMEMAX+1];
+SC_VDECL int sc_namespace_depth;
+SC_VDECL int sc_namespace_lens[sMAX_NS_DEPTH];
+SC_VDECL char sc_using_ns[sMAX_USING_NS][sNAMEMAX+1];
+SC_VDECL int sc_using_ns_count;
+SC_FUNC void ns_mangle(char *dest, size_t destsz, const char *name);
+SC_FUNC int lex_qualified_symbol(char *dest, size_t destsz, const char *first);
 SC_VDECL int pc_naked;        /* if true mark following function as naked */
 SC_VDECL int pc_compat;       /* running in compatibility mode? */
 SC_VDECL int pc_recursion;    /* enable detailed recursion report? */

@@ -1,0 +1,6 @@
+{
+  'test_type': 'runtime',
+  'output': """Namespace nested OK
+namespace_nested.amx returns 0""",
+  'should_fail': False
+}

@@ -1917,12 +1917,29 @@ static int primary(value *lval)
   clear_value(lval);    /* clear lval */
   tok=lex(&val,&st);
   if (tok==tSYMBOL) {
+    char qualname[sNAMEMAX+1];
+    int has_ns=lex_qualified_symbol(qualname,sizeof qualname,st);
+    int cmptag=lval->cmptag;
+    symbol *csym=findconst(qualname,&cmptag);
+    if (csym!=NULL) {
+      if (cmptag>1)
+        error(91,csym->name);  /* ambiguity: multiple matching constants (different tags) */
+      lval->constval=csym->addr;
+      ldconst(lval->constval,sPRI);
+      lval->ident=iCONSTEXPR;
+      lval->tag=csym->tag;
+      lval->sym=csym;
+      markusage(csym,uREAD);
+      return FALSE;
+    } /* if */
+    (void)has_ns;
     /* lastsymbol is char[sNAMEMAX+1], lex() should have truncated any symbol
      * to sNAMEMAX significant characters */
-    assert(strlen(st)<sizeof lastsymbol);
-    strcpy(lastsymbol,st);
+    assert(strlen(qualname)<sizeof lastsymbol);
+    strcpy(lastsymbol,qualname);
+    st=lastsymbol;
   } /* if */
-  if (tok==tSYMBOL && !findconst(st,NULL)) {
+  if (tok==tSYMBOL) {
     /* first look for a local variable */
     if ((sym=findloc(st))!=0) {
       if (sym->ident==iLABEL) {

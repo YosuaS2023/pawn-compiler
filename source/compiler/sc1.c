@@ -611,6 +611,9 @@ int pc_compile(int argc, char *argv[])
       } /* if */
     } /* if */
     preprocess();                       /* fetch first line */
+    sc_namespace[0]='\0';
+    sc_namespace_depth=0;
+    sc_using_ns_count=0;
     parse();                            /* process all input */
     sc_parsenum++;
   } while (sc_reparse);
@@ -698,6 +701,9 @@ int pc_compile(int argc, char *argv[])
       plungequalifiedfile(incfname);    /* parse implicit include file (again) */
   } /* if */
   preprocess();                         /* fetch first line */
+  sc_namespace[0]='\0';
+  sc_namespace_depth=0;
+  sc_using_ns_count=0;
   parse();                              /* process all input */
   if (sc_listing)
     goto cleanup;
@@ -871,6 +877,8 @@ int pc_addtag(char *name)
 }
 
 static int inline_counter = 0;
+static symbol *sw_streq_sym = NULL;
+static int sw_streq_label = 0;
 
 static void resetglobals(void)
 {
@@ -882,6 +890,8 @@ static void resetglobals(void)
   litidx=0;             /* index to literal table */
   stgidx=0;             /* index to the staging buffer */
   inline_counter=0;
+  sw_streq_sym=NULL;
+  sw_streq_label=0;
   parent_loctab=NULL;
   nested_curfunc=NULL;
   sc_labnum=0;          /* top value of (internal) labels */
@@ -1741,6 +1751,12 @@ static void parse(void)
       /* This can be a public function or a public variable; see the comment
        * above (for static functions/variables) for details.
        */
+      if (sc_namespace[0]!='\0') {
+        error(42);              /* invalid combination of class specifiers */
+        lexclr(TRUE);
+        litidx=0;
+        break;
+      } /* if */
       if (getclassspec(tok,&fpublic,&fstatic,&fstock,&fconst)) {
         assert(!fstatic);
         declfuncvar(fpublic,fstatic,fstock,fconst);
@@ -1766,13 +1782,71 @@ static void parse(void)
       } /* if */
       break;
     case tNATIVE:
+      if (sc_namespace[0]!='\0') {
+        error(42);              /* invalid combination of class specifiers */
+        lexclr(TRUE);
+        litidx=0;
+        break;
+      } /* if */
       funcstub(TRUE);           /* create a dummy function */
       break;
     case tFORWARD:
       funcstub(FALSE);
       break;
+    case tNAMESPACE:
+      if (sc_namespace_depth>=sMAX_NS_DEPTH) {
+        error(103);             /* nesting too deep */
+        lexclr(TRUE);
+        break;
+      } /* if */
+      sc_namespace_lens[sc_namespace_depth++]=(int)strlen(sc_namespace);
+      do {
+        if (lex(&val,&str)!=tSYMBOL) {
+          error(20,str);
+          break;
+        } /* if */
+        if (sc_namespace[0]!='\0') {
+          if (strlen(sc_namespace)+2+strlen(str)>sNAMEMAX) {
+            error(200,sc_namespace,sNAMEMAX);
+          } else {
+            strcat(sc_namespace,"::");
+            strcat(sc_namespace,str);
+          } /* if */
+        } else {
+          strlcpy(sc_namespace,str,sizeof sc_namespace);
+        } /* if */
+      } while (matchtoken(tDBLCOLON));
+      needtoken('{');
+      break;
+    case tUSING:
+      if (needtoken(tNAMESPACE)) {
+        char nsname[sNAMEMAX+1];
+        if (lex(&val,&str)==tSYMBOL) {
+          lex_qualified_symbol(nsname,sizeof nsname,str);
+          if (sc_using_ns_count<sMAX_USING_NS) {
+            int ui,dup=FALSE;
+            for (ui=0; ui<sc_using_ns_count; ui++) {
+              if (strcmp(sc_using_ns[ui],nsname)==0) {
+                dup=TRUE;
+                break;
+              } /* if */
+            } /* for */
+            if (!dup)
+              strlcpy(sc_using_ns[sc_using_ns_count++],nsname,sizeof sc_using_ns[0]);
+          } /* if */
+        } else {
+          error(20,str);
+        } /* if */
+      } /* if */
+      needtoken(tTERM);
+      break;
     case '}':
-      error(54);                /* unmatched closing brace */
+      if (sc_namespace_depth>0) {
+        sc_namespace_depth--;
+        sc_namespace[sc_namespace_lens[sc_namespace_depth]]='\0';
+      } else {
+        error(54);              /* unmatched closing brace */
+      } /* if */
       break;
     case '{':
       error(55);                /* start of function body without function header */
@@ -2041,6 +2115,8 @@ static void declglb(char *firstname,int firsttag,int fpublic,int fstatic,int fst
       assert(strlen(str)<=sNAMEMAX);
       strcpy(name,str);                 /* save symbol name */
     } /* if */
+    if (sc_namespace[0]!='\0')
+      ns_mangle(name,sizeof name,name);
     ispublic=fpublic;
     if (name[0]==PUBLIC_CHAR) {
       ispublic=TRUE;                    /* implicitly public variable */
@@ -2888,6 +2964,8 @@ static void decl_const(int vclass)
       error(20,str);                    /* invalid symbol name */
     symbolline=fline;                   /* save line where symbol was found */
     strcpy(constname,str);              /* save symbol name */
+    if (vclass==sGLOBAL && sc_namespace[0]!='\0')
+      ns_mangle(constname,sizeof constname,constname);
     needtoken('=');
     constexpr(&val,&exprtag,NULL);      /* get value */
     /* add_constant() checks for duplicate definitions */
@@ -2955,6 +3033,8 @@ static void decl_enum(int vclass,int fstatic)
   } /* if */
 
   if (!strempty(enumname)) {
+    if (vclass==sGLOBAL && sc_namespace[0]!='\0')
+      ns_mangle(enumname,sizeof enumname,enumname);
     /* already create the root symbol, so the fields can have it as their "parent" */
     enumsym=add_constant(enumname,0,vclass,tag);
     if (enumsym!=NULL) {
@@ -2982,6 +3062,8 @@ static void decl_enum(int vclass,int fstatic)
     if (needtoken(tSYMBOL)) {           /* read in (new) token */
       tokeninfo(&val,&str);             /* get the information */
       strcpy(constname,str);            /* save symbol name */
+      if (vclass==sGLOBAL && sc_namespace[0]!='\0')
+        ns_mangle(constname,sizeof constname,constname);
     } else {
       constname[0]='\0';
     } /* if */
@@ -3626,6 +3708,8 @@ static void funcstub(int fnative)
     } /* if */
     strcpy(symbolname,str);
   } /* if */
+  if (!fnative && sc_namespace[0]!='\0')
+    ns_mangle(symbolname,sizeof symbolname,symbolname);
   needtoken('(');               /* only functions may be native/forward */
 
   sym=fetchfunc(symbolname,tag);/* get a pointer to the function entry */
@@ -3753,6 +3837,8 @@ static int newfunc(char *firstname,int firsttag,int fpublic,int fstatic,int stoc
   /* check whether this is a function or a variable declaration */
   if (!matchtoken('('))
     return FALSE;
+  if (sc_namespace[0]!='\0' && !fpublic)
+    ns_mangle(symbolname,sizeof symbolname,symbolname);
   /* so it is a function, proceed */
   funcline=fline;               /* save line at which the function is defined */
   if (symbolname[0]==PUBLIC_CHAR) {
@@ -6005,11 +6091,219 @@ static int dofor(void)
  *   param = table offset (code segment)
  *
  */
+typedef struct s_str_case {
+  cell str_addr;
+  int label;
+  cell *cells;
+  int len;
+  struct s_str_case *next;
+} str_case_t;
+
+static void emit_sw_streq_func(void)
+{
+  int lbl_loop, lbl_not_eq, lbl_is_eq;
+
+  if (sw_streq_label != 0)
+    return;
+
+  sw_streq_sym = fetchfunc("__sw$streq", 0);
+  if (sw_streq_sym == NULL)
+    return;
+  sw_streq_label = getlabel();
+  sw_streq_sym->addr = sw_streq_label;
+  sw_streq_sym->usage |= uSTOCK | uDEFINE | uRETVALUE;
+
+  lbl_loop = getlabel();
+  lbl_not_eq = getlabel();
+  lbl_is_eq = getlabel();
+
+  deferred_capture_start();
+  begcseg();
+  setlabel(sw_streq_label);
+  startfunc(sw_streq_sym->name, TRUE);
+
+  setlabel(lbl_loop);
+  stgwrite("\tlref.s.pri ");
+  outval(3 * sizeof(cell), TRUE);
+  code_idx += opcodes(1) + opargs(1);
+
+  stgwrite("\tlref.s.alt ");
+  outval(4 * sizeof(cell), TRUE);
+  code_idx += opcodes(1) + opargs(1);
+
+  ob_eq();
+  jmp_eq0(lbl_not_eq);
+
+  stgwrite("\tlref.s.pri ");
+  outval(3 * sizeof(cell), TRUE);
+  code_idx += opcodes(1) + opargs(1);
+  jmp_eq0(lbl_is_eq);
+
+  stgwrite("\tload.s.pri ");
+  outval(3 * sizeof(cell), TRUE);
+  code_idx += opcodes(1) + opargs(1);
+  addconst(sizeof(cell));
+  stgwrite("\tstor.s.pri ");
+  outval(3 * sizeof(cell), TRUE);
+  code_idx += opcodes(1) + opargs(1);
+
+  stgwrite("\tload.s.pri ");
+  outval(4 * sizeof(cell), TRUE);
+  code_idx += opcodes(1) + opargs(1);
+  addconst(sizeof(cell));
+  stgwrite("\tstor.s.pri ");
+  outval(4 * sizeof(cell), TRUE);
+  code_idx += opcodes(1) + opargs(1);
+
+  jumplabel(lbl_loop);
+
+  setlabel(lbl_not_eq);
+  ldconst(0, sPRI);
+  ffret(TRUE);
+
+  setlabel(lbl_is_eq);
+  ldconst(1, sPRI);
+  ffret(TRUE);
+
+  endfunc();
+  sw_streq_sym->codeaddr = code_idx;
+  deferred_capture_end();
+}
+
+static void doswitch_string(void)
+{
+  int lbl_table, lbl_exit, lbl_case, lbl_default;
+  int swdefault, casecount;
+  int tok, endtok;
+  cell val, sw_var_offset;
+  char *str;
+  str_case_t *cases_head = NULL, *cases_tail = NULL, *c, *next_c;
+
+  pushreg(sPRI);
+  declared += 1;
+  sw_var_offset = -declared * (int)sizeof(cell);
+
+  lbl_table = getlabel();
+  lbl_case = 0;
+  lbl_default = 0;
+  jumplabel(lbl_table);
+
+  if (matchtoken(tBEGIN)) {
+    endtok = tEND;
+  } else {
+    endtok = '}';
+    needtoken('{');
+  }
+  lbl_exit = getlabel();
+  swdefault = FALSE;
+  casecount = 0;
+
+  do {
+    tok = lex(&val, &str);
+    switch (tok) {
+    case tCASE:
+      if (swdefault != FALSE)
+        error(15); /* "default" case must be last in switch statement */
+      lbl_case = getlabel();
+      do {
+        casecount++;
+        tok = lex(&val, &str);
+        if (tok != tSTRING) {
+          error(1, "-string-", str);
+          lexclr(FALSE);
+          break;
+        }
+        {
+          cell str_addr = (val + glb_declared) * (cell)sizeof(cell);
+          int len = litidx - (int)val;
+          int is_dup = FALSE;
+          for (c = cases_head; c != NULL; c = c->next) {
+            if (c->len == len && memcmp(c->cells, &litq[val], len * sizeof(cell)) == 0) {
+              error(40, casecount); /* duplicate "case" label */
+              is_dup = TRUE;
+              break;
+            }
+          }
+          if (!is_dup) {
+            c = (str_case_t *)malloc(sizeof(str_case_t));
+            if (c == NULL) {
+              error(103);
+              break;
+            }
+            c->str_addr = str_addr;
+            c->label = lbl_case;
+            c->len = len;
+            c->cells = (cell *)malloc(len * sizeof(cell));
+            if (c->cells != NULL)
+              memcpy(c->cells, &litq[val], len * sizeof(cell));
+            c->next = NULL;
+            if (cases_head == NULL) {
+              cases_head = cases_tail = c;
+            } else {
+              cases_tail->next = c;
+              cases_tail = c;
+            }
+          }
+        }
+      } while (matchtoken(','));
+      needtoken(':');
+      setlabel(lbl_case);
+      statement(NULL, FALSE);
+      jumplabel(lbl_exit);
+      break;
+    case tDEFAULT:
+      if (swdefault != FALSE)
+        error(16); /* multiple defaults in switch */
+      lbl_default = getlabel();
+      setlabel(lbl_default);
+      needtoken(':');
+      swdefault = TRUE;
+      statement(NULL, FALSE);
+      jumplabel(lbl_exit);
+      break;
+    default:
+      if (tok != endtok) {
+        error(2);
+        indent_nowarn = TRUE;
+        tok = endtok;
+      }
+    }
+  } while (tok != endtok);
+
+  setlabel(lbl_table);
+  if (sc_status == statWRITE) {
+    emit_sw_streq_func();
+    for (c = cases_head; c != NULL; c = c->next) {
+      ldconst(c->str_addr, sPRI);
+      pushreg(sPRI);
+      stgwrite("\tpush.s ");
+      outval(sw_var_offset, TRUE);
+      code_idx += opcodes(1) + opargs(1);
+      ldconst(2 * (cell)sizeof(cell), sPRI);
+      pushreg(sPRI);
+      ffcall(sw_streq_sym, itoh((ucell)sw_streq_label), 2);
+      jmp_ne0(c->label);
+    }
+    if (swdefault != FALSE)
+      jumplabel(lbl_default);
+  }
+
+  setlabel(lbl_exit);
+  modstk((int)sizeof(cell));
+  declared -= 1;
+
+  for (c = cases_head; c != NULL; c = next_c) {
+    next_c = c->next;
+    free(c->cells);
+    free(c);
+  }
+}
+
 static void doswitch(void)
 {
   int lbl_table,lbl_exit,lbl_case;
   int swdefault,casecount;
-  int tok,endtok;
+  int tok,endtok,ident;
   cell val;
   char *str;
   constvalue_root caselist = { NULL, NULL};   /* case list starts empty */
@@ -6017,8 +6311,12 @@ static void doswitch(void)
   char labelname[sNAMEMAX+1];
 
   endtok= matchtoken('(') ? ')' : tDO;
-  doexpr(TRUE,FALSE,FALSE,FALSE,NULL,NULL,TRUE);/* evaluate switch expression */
+  ident=doexpr(TRUE,FALSE,TRUE,FALSE,NULL,NULL,TRUE);/* evaluate switch expression */
   needtoken(endtok);
+  if (ident==iARRAY || ident==iREFARRAY) {
+    doswitch_string();
+    return;
+  } /* if */
   /* generate the code for the switch statement, the label is the address
    * of the case table (to be generated later).
    */

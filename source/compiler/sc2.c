@@ -2169,11 +2169,11 @@ SC_FUNC void lexinit(void)
 char *sc_tokens[] = {
          "*=", "/=", "%=", "+=", "-=", "<<=", ">>>=", ">>=", "&=", "^=", "|=",
          "||", "&&", "==", "!=", "<=", ">=", "<<", ">>>", ">>", "++", "--",
-         "...", "..",
+         "...", "..", "::",
          "__addressof", "assert", "*begin", "break", "case", "char", "const", "continue",
          "default", "defined", "do", "else", "__emit", "*end", "enum", "exit", "for",
-         "forward", "goto", "if", "__inline", "native", "new", "operator", "public", "return", "sizeof",
-         "sleep", "state", "static", "stock", "switch", "tagof", "*then", "while",
+         "forward", "goto", "if", "__inline", "namespace", "native", "new", "operator", "public", "return", "sizeof",
+         "sleep", "state", "static", "stock", "switch", "tagof", "*then", "using", "while",
          "#assert", "#define", "#else", "#elseif", "#emit", "#endif", "#endinput",
          "#endscript", "#error", "#file", "#if", "#include", "#line", "#pragma",
          "#tryinclude", "#undef", "#warning",
@@ -3189,11 +3189,67 @@ SC_FUNC void markusage(symbol *sym,int usage)
 }
 
 
-/*  findglb
+/*  ns_mangle
  *
- *  Returns a pointer to the global symbol (if found) or NULL (if not found)
+ *  Prefixes "name" with the current namespace (if any) into "dest".
  */
-SC_FUNC symbol *findglb(const char *name,int filter)
+SC_FUNC void ns_mangle(char *dest, size_t destsz, const char *name)
+{
+  char buf[sNAMEMAX * 2 + 4];
+  if (sc_namespace[0] == '\0' || strchr(name, ':') != NULL) {
+    strlcpy(dest, name, (int)destsz);
+    return;
+  }
+  snprintf(buf, sizeof buf, "%s::%s", sc_namespace, name);
+  if (strlen(buf) > sNAMEMAX) {
+    buf[sNAMEMAX] = '\0';
+    error(200, buf, sNAMEMAX);
+  }
+  strlcpy(dest, buf, (int)destsz);
+}
+
+/*  lex_qualified_symbol
+ *
+ *  Consumes any trailing "::ident" segments after "first" and stores the
+ *  qualified name in "dest". Returns TRUE if "::" was encountered.
+ */
+SC_FUNC int lex_qualified_symbol(char *dest, size_t destsz, const char *first)
+{
+  int qualified = FALSE;
+  cell val;
+  char *str;
+  char buf[sNAMEMAX * 2 + 4];
+
+  strlcpy(buf, first, sizeof buf);
+  for (;;) {
+    if (!_pushed) {
+      const unsigned char *p = lptr;
+      while (*p > '\0' && *p <= ' ')
+        p++;
+      if (p[0] != ':' || p[1] != ':')
+        break;
+    }
+    if (!matchtoken(tDBLCOLON))
+      break;
+    qualified = TRUE;
+    if (lex(&val, &str) != tSYMBOL) {
+      error(20, str);
+      break;
+    }
+    if (strlen(buf) + 2 + strlen(str) < sizeof buf) {
+      strcat(buf, "::");
+      strcat(buf, str);
+    }
+  }
+  if (strlen(buf) > sNAMEMAX) {
+    buf[sNAMEMAX] = '\0';
+    error(200, buf, sNAMEMAX);
+  }
+  strlcpy(dest, buf, (int)destsz);
+  return qualified;
+}
+
+static symbol *findglb_exact(const char *name,int filter)
 {
   /* find a symbol with a matching automaton first */
   symbol *sym=NULL;
@@ -3218,6 +3274,67 @@ SC_FUNC symbol *findglb(const char *name,int filter)
   if (sym==NULL)
     sym=find_symbol(&glbtab,name,fcurrent,-1,NULL);
   return sym;
+}
+
+/*  findglb
+ *
+ *  Returns a pointer to the global symbol (if found) or NULL (if not found)
+ */
+SC_FUNC symbol *findglb(const char *name,int filter)
+{
+  symbol *sym=NULL;
+  char buf[sNAMEMAX*2+4];
+
+  if (strchr(name,':')!=NULL) {
+    if (name[0]==':' && name[1]==':')
+      return findglb_exact(name+2,filter);
+    if (sc_namespace[0]!='\0') {
+      snprintf(buf,sizeof buf,"%s::%s",sc_namespace,name);
+      if (strlen(buf)<=sNAMEMAX) {
+        sym=findglb_exact(buf,filter);
+        if (sym!=NULL)
+          return sym;
+      }
+    }
+    return findglb_exact(name,filter);
+  }
+
+  if (sc_namespace[0]!='\0') {
+    char prefix[sNAMEMAX+1];
+    strcpy(prefix,sc_namespace);
+    while (prefix[0]!='\0') {
+      char *sep=NULL;
+      char *p;
+      snprintf(buf,sizeof buf,"%s::%s",prefix,name);
+      if (strlen(buf)<=sNAMEMAX) {
+        sym=findglb_exact(buf,filter);
+        if (sym!=NULL)
+          return sym;
+      }
+      for (p=prefix; p[0]!='\0' && p[1]!='\0'; p++) {
+        if (p[0]==':' && p[1]==':')
+          sep=p;
+      }
+      if (sep!=NULL)
+        *sep='\0';
+      else
+        prefix[0]='\0';
+    }
+  }
+
+  sym=findglb_exact(name,filter);
+  if (sym!=NULL)
+    return sym;
+
+  for (int i=0; i<sc_using_ns_count; i++) {
+    snprintf(buf,sizeof buf,"%s::%s",sc_using_ns[i],name);
+    if (strlen(buf)<=sNAMEMAX) {
+      sym=findglb_exact(buf,filter);
+      if (sym!=NULL)
+        return sym;
+    }
+  }
+  return NULL;
 }
 
 SC_FUNC symbol *capture_parent_var(symbol *func, symbol *sym)
@@ -3310,15 +3427,77 @@ SC_FUNC symbol *findloc(const char *name)
 SC_FUNC symbol *findconst(const char *name,int *cmptag)
 {
   symbol *sym;
+  char buf[sNAMEMAX*2+4];
 
   sym=find_symbol(&loctab,name,-1,-1,cmptag);  /* try local symbols first */
-  if (sym==NULL || sym->ident!=iCONSTEXPR)     /* not found, or not a constant */
-    sym=find_symbol(&glbtab,name,fcurrent,-1,cmptag);
-  if (sym==NULL || sym->ident!=iCONSTEXPR)
-    return NULL;
-  assert(sym->parent==NULL || (sym->usage & uENUMFIELD)!=0);
-  /* ^^^ constants have no hierarchy, but enumeration fields may have a parent */
-  return sym;
+  if (sym!=NULL && sym->ident==iCONSTEXPR) {
+    assert(sym->parent==NULL || (sym->usage & uENUMFIELD)!=0);
+    return sym;
+  }
+
+  if (strchr(name,':')!=NULL) {
+    const char *lookup=name;
+    if (name[0]==':' && name[1]==':') {
+      lookup=name+2;
+      sym=find_symbol(&glbtab,lookup,fcurrent,-1,cmptag);
+    } else {
+      sym=NULL;
+      if (sc_namespace[0]!='\0') {
+        snprintf(buf,sizeof buf,"%s::%s",sc_namespace,name);
+        if (strlen(buf)<=sNAMEMAX)
+          sym=find_symbol(&glbtab,buf,fcurrent,-1,cmptag);
+      }
+      if (sym==NULL || sym->ident!=iCONSTEXPR)
+        sym=find_symbol(&glbtab,name,fcurrent,-1,cmptag);
+    }
+    if (sym==NULL || sym->ident!=iCONSTEXPR)
+      return NULL;
+    assert(sym->parent==NULL || (sym->usage & uENUMFIELD)!=0);
+    return sym;
+  }
+
+  if (sc_namespace[0]!='\0') {
+    char prefix[sNAMEMAX+1];
+    strcpy(prefix,sc_namespace);
+    while (prefix[0]!='\0') {
+      char *sep=NULL;
+      char *p;
+      snprintf(buf,sizeof buf,"%s::%s",prefix,name);
+      if (strlen(buf)<=sNAMEMAX) {
+        sym=find_symbol(&glbtab,buf,fcurrent,-1,cmptag);
+        if (sym!=NULL && sym->ident==iCONSTEXPR) {
+          assert(sym->parent==NULL || (sym->usage & uENUMFIELD)!=0);
+          return sym;
+        }
+      }
+      for (p=prefix; p[0]!='\0' && p[1]!='\0'; p++) {
+        if (p[0]==':' && p[1]==':')
+          sep=p;
+      }
+      if (sep!=NULL)
+        *sep='\0';
+      else
+        prefix[0]='\0';
+    }
+  }
+
+  sym=find_symbol(&glbtab,name,fcurrent,-1,cmptag);
+  if (sym!=NULL && sym->ident==iCONSTEXPR) {
+    assert(sym->parent==NULL || (sym->usage & uENUMFIELD)!=0);
+    return sym;
+  }
+
+  for (int i=0; i<sc_using_ns_count; i++) {
+    snprintf(buf,sizeof buf,"%s::%s",sc_using_ns[i],name);
+    if (strlen(buf)<=sNAMEMAX) {
+      sym=find_symbol(&glbtab,buf,fcurrent,-1,cmptag);
+      if (sym!=NULL && sym->ident==iCONSTEXPR) {
+        assert(sym->parent==NULL || (sym->usage & uENUMFIELD)!=0);
+        return sym;
+      }
+    }
+  }
+  return NULL;
 }
 
 SC_FUNC symbol *finddepend(const symbol *parent)

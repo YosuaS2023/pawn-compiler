@@ -111,6 +111,12 @@ SC_VDEFINE jmp_buf errbuf;
 SC_VDEFINE int emit_flags;
 SC_VDEFINE int emit_stgbuf_idx;
 
+SC_VDEFINE char sc_namespace[sNAMEMAX+1] = "";
+SC_VDEFINE int sc_namespace_depth = 0;
+SC_VDEFINE int sc_namespace_lens[sMAX_NS_DEPTH];
+SC_VDEFINE char sc_using_ns[sMAX_USING_NS][sNAMEMAX+1];
+SC_VDEFINE int sc_using_ns_count = 0;
+
 #if !defined SC_LIGHT
   SC_VDEFINE int sc_makereport=FALSE; /* generate a cross-reference report */
 #endif
