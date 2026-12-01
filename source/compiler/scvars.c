@@ -121,6 +121,13 @@ SC_VDEFINE int sc_namespace_lens[sMAX_NS_DEPTH];
 SC_VDEFINE char sc_using_ns[sMAX_USING_NS][sNAMEMAX+1];
 SC_VDEFINE int sc_using_ns_count = 0;
 
+SC_VDEFINE unsigned char raw_pline[sLINEMAX+1];
+SC_VDEFINE int pline_was_expanded = FALSE;
+SC_VDEFINE source_span_t cur_span = { -1, 0, 0, 0, 0, -1, 0, "" };
+SC_VDEFINE diag_mode_t sc_diag_mode = DIAG_MODE_AUTO;
+SC_VDEFINE color_mode_t sc_color_mode = COLOR_AUTO;
+SC_VDEFINE pass_stream_t sc_pass_stream;
+
 #if !defined SC_LIGHT
   SC_VDEFINE int sc_makereport=FALSE; /* generate a cross-reference report */
 #endif

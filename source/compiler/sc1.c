@@ -73,6 +73,7 @@
 
 #include "lstring.h"
 #include "sc.h"
+#include "sc_pch.h"
 #include "version.h"
 
 static void resetglobals(void);
@@ -478,9 +479,16 @@ int pc_compile(int argc, char *argv[])
   #endif
   char *ptr;
   char *tname=NULL;
+  double t_compile_start=diag_now_sec();
+  uint64_t cache_flags_hash=0;
+  int cache_restored=0;
 
   /* set global variables to their initial value */
   binf=NULL;
+  diag_init();
+  cache_init();
+  pch_init();
+  cache_stream_init(&sc_pass_stream);
   initglobals();
   errorset(sRESET,0);
   errorset(sEXPRRELEASE,0);
@@ -523,6 +531,7 @@ int pc_compile(int argc, char *argv[])
   lcl_packstr=sc_packstr;
   lcl_needsemicolon=sc_needsemicolon;
   lcl_tabsize=sc_tabsize;
+  diag_configure(sc_diag_mode,sc_color_mode,lcl_tabsize);
   #if !defined NO_CODEPAGE
     if (!cp_set(codepage))      /* set codepage */
       error(108);               /* codepage mapping file not found */
@@ -558,6 +567,18 @@ int pc_compile(int argc, char *argv[])
   } else {
     strcpy(inpfname,get_sourcefile(0));
   } /* if */
+  cache_flags_hash=cache_compute_flags_hash(VERSION_INT,(int)sizeof(cell),sc_debug,
+                                            pc_optimize,sc_packstr,sc_needsemicolon,
+                                            sc_dataalign,pc_compat,sc_ctrlchar_org,NULL);
+  if (!sc_asmfile && !sc_listing && strempty(errfname) && get_sourcefile(1)==NULL &&
+      cache_get_mode()>=CACHE_AUTO) {
+    if (cache_try_restore(inpfname,binfname,cache_flags_hash)) {
+      cache_restored=1;
+      goto cleanup;
+    }
+    pch_try_load(inpfname,cache_flags_hash);
+  }
+  cache_record_dep(inpfname);
   inpf_org=(FILE*)pc_opensrc(inpfname);
   if (inpf_org==NULL)
     error(100,inpfname);
@@ -584,6 +605,8 @@ int pc_compile(int argc, char *argv[])
   sc_need_slice_rt=FALSE;
   inpfmark=pc_getpossrc(inpf_org);
   do {
+    if (cache_get_mode()==CACHE_MEM && !sc_listing)
+      cache_stream_reset_for_record(&sc_pass_stream);
     /* reset "defined" flag of all functions and global variables */
     reduce_referrers(&glbtab);
     delete_symbols(&glbtab,0,TRUE,FALSE);
@@ -600,20 +623,39 @@ int pc_compile(int argc, char *argv[])
     /* reset the source file */
     inpf=inpf_org;
     freading=TRUE;
-    pc_resetsrc(inpf,inpfmark); /* reset file position */
-    fline=skipinput;            /* reset line number */
-    sc_reparse=FALSE;           /* assume no extra passes */
-    sc_status=statFIRST;        /* resetglobals() resets it to IDLE */
-    setstringconstants();
-    setfileconst(inpfname);
-    if (!strempty(incfname)) {
-      if (strcmp(incfname,sDEF_PREFIX)==0) {
-        plungefile(incfname,FALSE,TRUE);    /* parse "default.inc" */
-      } else {
-        if (!plungequalifiedfile(incfname)) /* parse "prefix" include file */
-          error(100,incfname);          /* cannot read from ... (fatal error) */
+    if (pch_is_loaded()) {
+      delete_symbols(&glbtab,0,TRUE,TRUE);
+      hashtable_term(&symbol_cache_ht);
+      hashtable_init(&symbol_cache_ht,sizeof(symbol *),(16384/3*2),NULL);
+      delete_consttable(&tagname_tab);
+      delete_consttable(&libname_tab);
+      delete_consttable(&sc_automaton_tab);
+      delete_consttable(&sc_state_tab);
+      delete_dbgstringtable();
+      delete_aliastable();
+      pch_restore_pass1_state(inpf_org,inpfname,&fline);
+      fcurrent=0;
+      sc_reparse=FALSE;
+      sc_status=statFIRST;
+      line_sym=findconst("__line",NULL);
+      setstringconstants();
+      setfileconst(inpfname);
+    } else {
+      pc_resetsrc(inpf,inpfmark); /* reset file position */
+      fline=skipinput;            /* reset line number */
+      sc_reparse=FALSE;           /* assume no extra passes */
+      sc_status=statFIRST;        /* resetglobals() resets it to IDLE */
+      setstringconstants();
+      setfileconst(inpfname);
+      if (!strempty(incfname)) {
+        if (strcmp(incfname,sDEF_PREFIX)==0) {
+          plungefile(incfname,FALSE,TRUE);    /* parse "default.inc" */
+        } else {
+          if (!plungequalifiedfile(incfname)) /* parse "prefix" include file */
+            error(100,incfname);          /* cannot read from ... (fatal error) */
+        } /* if */
       } /* if */
-    } /* if */
+    }
     sc_slice_rt_injected=sc_need_slice_rt;
     if (sc_need_slice_rt)
       plunge_slice_runtime();
@@ -703,15 +745,24 @@ int pc_compile(int argc, char *argv[])
   setstringconstants();
   setfileconst(inpfname);
   insert_dbgfile(inpfname);
-  if (!strempty(incfname)) {
-    if (strcmp(incfname,sDEF_PREFIX)==0)
-      plungefile(incfname,FALSE,TRUE);  /* parse "default.inc" (again) */
-    else
-      plungequalifiedfile(incfname);    /* parse implicit include file (again) */
-  } /* if */
-  sc_slice_rt_injected=sc_need_slice_rt;
-  if (sc_need_slice_rt)
-    plunge_slice_runtime();
+  if (cache_get_mode()==CACHE_MEM && !sc_listing)
+    cache_stream_begin_replay(&sc_pass_stream);
+  else if (pch_is_loaded()) {
+    pch_restore_pass2_subst();
+    pch_begin_pass2_replay();
+  } else if (pch_has_checkpoint())
+    cache_stream_reset_for_record(pch_get_pass2_stream());
+  if (!sc_pass_stream.replaying && !pch_get_pass2_stream()->replaying) {
+    if (!strempty(incfname)) {
+      if (strcmp(incfname,sDEF_PREFIX)==0)
+        plungefile(incfname,FALSE,TRUE);  /* parse "default.inc" (again) */
+      else
+        plungequalifiedfile(incfname);    /* parse implicit include file (again) */
+    } /* if */
+    sc_slice_rt_injected=sc_need_slice_rt;
+    if (sc_need_slice_rt)
+      plunge_slice_runtime();
+  }
   preprocess();                         /* fetch first line */
   sc_namespace[0]='\0';
   sc_namespace_depth=0;
@@ -734,7 +785,7 @@ cleanup:
     inpf=NULL;
   }
   /* write the binary file (the file is already open) */
-  if (!(sc_asmfile || sc_listing) && errnum==0 && jmpcode==0) {
+  if (!cache_restored && !(sc_asmfile || sc_listing) && errnum==0 && jmpcode==0) {
     assert(binf!=NULL);
     pc_resetasm(outf);          /* flush and loop back, for reading */
     #if !defined SC_LIGHT
@@ -750,9 +801,15 @@ cleanup:
     pc_closebin(binf,errnum!=0);
     binf=NULL;
   } /* if */
+  if (!cache_restored && !(sc_asmfile || sc_listing) && errnum==0 && jmpcode==0 && get_sourcefile(1)==NULL) {
+    if (warnnum==0)
+      cache_save(inpfname,binfname,cache_flags_hash);
+    if (pch_has_checkpoint() && !pch_is_loaded())
+      pch_save_to_disk(inpfname,cache_flags_hash);
+  }
 
   #if !defined SC_LIGHT
-    if (errnum==0 && strempty(errfname)) {
+    if (!cache_restored && errnum==0 && strempty(errfname)) {
       int recursion;
       long stacksize=max_stacksize(&glbtab,&recursion);
       int flag_exceed=0;
@@ -817,7 +874,12 @@ cleanup:
   #endif
   delete_autolisttable();
   delete_heaplisttable();
-  if (errnum!=0) {
+  if (diag_is_modern_active(!strempty(errfname))) {
+    diag_print_summary(errnum,warnnum,diag_now_sec()-t_compile_start,cache_get_status_str());
+    retcode=(errnum!=0) ? 1 : (warnnum!=0 ? 0 : jmpcode);
+  } else if (diag_is_json_active(!strempty(errfname))) {
+    retcode=(errnum!=0) ? 1 : (warnnum!=0 ? 0 : jmpcode);
+  } else if (errnum!=0) {
     if (strempty(errfname))
       pc_printf("\n%d Error%s.\n",errnum,(errnum>1) ? "s" : "");
     retcode=1;
@@ -830,6 +892,10 @@ cleanup:
     if (retcode==0 && verbosity>=2)
       pc_printf("\nDone.\n");
   } /* if */
+  cache_stream_free(&sc_pass_stream);
+  pch_shutdown();
+  cache_shutdown();
+  diag_shutdown();
   #if defined	__WIN32__ || defined _WIN32 || defined _Windows
     if (IsWindow(hwndFinish))
       PostMessage(hwndFinish,RegisterWindowMessage("PawnNotify"),retcode,0L);
@@ -1066,6 +1132,51 @@ static void parseoptions(int argc,char **argv,char *oname,char *ename,char *pnam
     #else
       isoption= argv[arg][0]=='/' || argv[arg][0]=='-';
     #endif
+    if (argv[arg][0]=='-' && argv[arg][1]=='-') {
+      const char *opt=&argv[arg][2];
+      if (strncmp(opt,"cache=",6)==0) {
+        const char *m=opt+6;
+        if (strcmp(m,"off")==0)
+          cache_configure(CACHE_OFF,NULL,0);
+        else if (strcmp(m,"mem")==0)
+          cache_configure(CACHE_MEM,NULL,0);
+        else if (strcmp(m,"auto")==0)
+          cache_configure(CACHE_AUTO,NULL,0);
+        else if (strcmp(m,"disk")==0)
+          cache_configure(CACHE_DISK,NULL,0);
+        else
+          about();
+      } else if (strncmp(opt,"cache-dir=",10)==0) {
+        cache_configure(cache_get_mode(),opt+10,0);
+      } else if (strcmp(opt,"cache-stats")==0) {
+        cache_configure(cache_get_mode(),NULL,1);
+      } else if (strncmp(opt,"diag=",5)==0) {
+        const char *d=opt+5;
+        if (strcmp(d,"auto")==0)
+          sc_diag_mode=DIAG_MODE_AUTO;
+        else if (strcmp(d,"modern")==0)
+          sc_diag_mode=DIAG_MODE_MODERN;
+        else if (strcmp(d,"legacy")==0)
+          sc_diag_mode=DIAG_MODE_LEGACY;
+        else if (strcmp(d,"json")==0)
+          sc_diag_mode=DIAG_MODE_JSON;
+        else
+          about();
+      } else if (strncmp(opt,"color=",6)==0) {
+        const char *c=opt+6;
+        if (strcmp(c,"auto")==0)
+          sc_color_mode=COLOR_AUTO;
+        else if (strcmp(c,"always")==0)
+          sc_color_mode=COLOR_ALWAYS;
+        else if (strcmp(c,"never")==0)
+          sc_color_mode=COLOR_NEVER;
+        else
+          about();
+      } else {
+        about();
+      }
+      continue;
+    }
     if (isoption) {
       ptr=&argv[arg][1];
       switch (*ptr) {

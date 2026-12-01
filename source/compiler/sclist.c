@@ -504,3 +504,28 @@ SC_FUNC void delete_dbgstringtable(void)
   delete_stringtable(&dbgstrings);
   assert(dbgstrings.strings==NULL);
 }
+
+SC_FUNC stringpair *sclist_get_subst_head(void)
+{
+#if !defined NO_DEFINE
+  return substpair.next;
+#else
+  return NULL;
+#endif
+}
+
+SC_FUNC stringpair *sclist_get_alias_head(void)
+{
+  return alias_tab.next;
+}
+
+SC_FUNC stringlist *sclist_get_dbgstrings(void)
+{
+  return &dbgstrings;
+}
+
+SC_FUNC void sclist_insert_dbgstring_raw(const char *str)
+{
+  if (str != NULL)
+    insert_string(&dbgstrings, (char *)str);
+}

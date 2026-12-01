@@ -999,6 +999,16 @@ SC_FUNC int plunge_slice_runtime(void);
 SC_FUNC int is_slice_runtime_file(void *f);
 SC_FUNC char *read_slice_runtime_line(unsigned char *line, int num);
 
+#include "sc_diag.h"
+#include "sc_cache.h"
+
+SC_VDECL unsigned char raw_pline[sLINEMAX+1];
+SC_VDECL int pline_was_expanded;
+SC_VDECL source_span_t cur_span;
+SC_VDECL diag_mode_t sc_diag_mode;
+SC_VDECL color_mode_t sc_color_mode;
+SC_VDECL pass_stream_t sc_pass_stream;
+
 #if !defined SC_LIGHT
   SC_VDECL int sc_makereport; /* generate a cross-reference report */
 #endif

@@ -30,6 +30,7 @@
 #include <sys/stat.h>
 #include "lstring.h"
 #include "sc.h"
+#include "sc_pch.h"
 #if defined LINUX || defined __FreeBSD__ || defined __OpenBSD__
   #include <sclinux.h>
 #endif
@@ -202,6 +203,7 @@ static char extensions[][6] = { "", ".inc", ".p", ".pawn" };
   setfileconst(inpfname);
   listline=-1;              /* force a #line directive when changing the file */
   sc_is_utf8=(short)scan_utf8(inpf,real_path);
+  cache_record_dep(real_path);
   free(real_path);
   return TRUE;
 }
@@ -1781,6 +1783,20 @@ static int command(void)
             name[i]=*lptr;
           name[i]='\0';
           parsesingleoption(name);
+        } else if (strcmp(str,"cache_point")==0) {
+          if (sc_status==statFIRST) {
+            if (!pch_is_loaded() && !pch_has_checkpoint() &&
+                inpf==inpf_org && !sc_listing && !sc_asmfile &&
+                get_sourcefile(1)==NULL && cache_get_mode()>=CACHE_AUTO) {
+              fpos_t cp_pos;
+              fgetpos((FILE*)inpf_org, &cp_pos);
+              pch_mark_checkpoint(inpfname, fline, &cp_pos, sizeof(fpos_t));
+              pch_capture_pass1_state();
+            }
+          } else if (sc_status==statWRITE) {
+            if (pch_has_checkpoint() && pch_get_pass2_stream()->recording)
+              pch_get_pass2_stream()->recording=0;
+          }
         } else {
           error(207);           /* unknown #pragma */
         } /* if */
@@ -2334,8 +2350,19 @@ static void substallpatterns(unsigned char *line,int buffersize)
     subst=find_subst((char*)start,prefixlen);
     if (subst!=NULL) {
       /* properly match the pattern and substitute */
-      if (!substpattern(start,buffersize-(int)(start-line),subst->first,subst->second))
+      if (!substpattern(start,buffersize-(int)(start-line),subst->first,subst->second)) {
         start=end;      /* match failed, skip this prefix */
+      } else {
+        if (!pline_was_expanded) {
+          size_t mlen = 0;
+          pline_was_expanded = TRUE;
+          while (subst->first[mlen] != '\0' && subst->first[mlen] != '(' && mlen < sizeof(cur_span.macro_name) - 1) {
+            cur_span.macro_name[mlen] = subst->first[mlen];
+            mlen++;
+          }
+          cur_span.macro_name[mlen] = '\0';
+        }
+      }
       /* match succeeded: do not update "start", because the substitution text
        * may be matched by other macros
        */
@@ -2362,11 +2389,77 @@ static void substallpatterns(unsigned char *line,int buffersize)
 SC_FUNC void preprocess(void)
 {
   int iscommand;
+  pass_stream_t *active_replay = sc_pass_stream.replaying ? &sc_pass_stream
+                               : (pch_get_pass2_stream()->replaying ? pch_get_pass2_stream() : NULL);
+
+  if (active_replay != NULL) {
+    static int16_t last_replay_fid = -1;
+    if (active_replay->read_cursor == 0)
+      last_replay_fid = -1;
+    do {
+      int16_t fid = -1, fcur = 0;
+      int32_t oline = 0;
+      uint8_t lflags = 0, liflevel = 0;
+      if (!cache_stream_next(active_replay, pline, sLINEMAX + 1, &fid, &fcur, &oline, &lflags, &liflevel)) {
+        if (active_replay == pch_get_pass2_stream()) {
+          pch_resume_after_pass2_replay(inpf_org, inpfname, get_sourcefile(0), &fline);
+          iflevel = 0;
+          skiplevel = 0;
+          break; /* fall through to normal readline() for post-checkpoint lines */
+        }
+        freading = FALSE;
+        pline[0] = '\0';
+        lptr = pline;
+        return;
+      }
+      if (fid >= 0 && fid != last_replay_fid) {
+        const char *fn = diag_get_filename(fid);
+        if (fn != NULL) {
+          free(inpfname);
+          inpfname = (char *)malloc(_MAX_PATH);
+          if (inpfname != NULL) {
+            strlcpy(inpfname, fn, _MAX_PATH);
+            insert_dbgfile(inpfname);
+            setfiledirect(inpfname);
+            setfileconst(inpfname);
+          }
+        }
+        last_replay_fid = fid;
+      }
+      fcurrent = fcur;
+      fline = (int)oline;
+      pline_was_expanded = (lflags & SLF_MACRO_EXPANDED) ? TRUE : FALSE;
+      if (lflags & SLF_INDENT_NOWARN)
+        indent_nowarn = TRUE;
+      if (lflags & SLF_TERM) {
+        lptr = term_expr;
+        return;
+      }
+      if (lflags & SLF_EMPTY) {
+        errorset(sRESET, 0);
+        continue;
+      }
+      if (lflags & SLF_DIRECTIVE) {
+        errorset(sRESET, 0);
+        iflevel = (int)liflevel;
+        skiplevel = (int)liflevel;
+        lptr = pline;
+        command();
+        continue;
+      }
+      lptr = pline;
+      return;
+    } while (1);
+  }
 
   if (!freading)
     return;
   do {
+    uint8_t ifl_before = (uint8_t)(iflevel >= 0 && iflevel < 255 ? iflevel : 0);
     readline(pline);
+    memcpy(raw_pline,pline,sLINEMAX+1);
+    pline_was_expanded=FALSE;
+    cur_span.macro_name[0]='\0';
     stripcomment(pline);  /* ??? no need for this when reading back from list file (in the second pass) */
     lptr=pline;           /* set "line pointer" to start of the parsing buffer */
     iscommand=command();
@@ -2379,6 +2472,41 @@ SC_FUNC void preprocess(void)
         lptr=pline;       /* reset "line pointer" to start of the parsing buffer */
       } /* if */
     #endif
+    {
+      pass_stream_t *active_rec = sc_pass_stream.recording ? &sc_pass_stream
+                                : (pch_get_pass2_stream()->recording ? pch_get_pass2_stream() : NULL);
+      if (active_rec != NULL && freading) {
+        int16_t fid = (int16_t)diag_register_file(inpfname);
+        uint8_t ifl = ifl_before;
+        if (iscommand==CMD_NONE) {
+          uint8_t fl = pline_was_expanded ? SLF_MACRO_EXPANDED : 0;
+          cache_stream_append(active_rec, pline, fid, fcurrent, fline, fl, ifl);
+        } else if (iscommand==CMD_TERM && lptr==term_expr) {
+          cache_stream_append(active_rec, NULL, fid, fcurrent, fline, SLF_TERM, ifl);
+        } else if (iscommand==CMD_EMPTYLINE) {
+          cache_stream_append(active_rec, NULL, fid, fcurrent, fline, SLF_EMPTY, ifl);
+        } else if (iscommand==CMD_DIRECTIVE) {
+          const unsigned char *p = pline;
+          while (*p==' ' || *p=='\t') p++;
+          if (*p=='#') p++;
+          while (*p==' ' || *p=='\t') p++;
+          if (strncmp((const char*)p,"define",6)!=0 &&
+              strncmp((const char*)p,"undef",5)!=0 &&
+              strncmp((const char*)p,"endinput",8)!=0 &&
+              strncmp((const char*)p,"endscript",9)!=0 &&
+              strncmp((const char*)p,"section",7)!=0) {
+            cache_stream_append(active_rec, pline, fid, fcurrent, fline, SLF_DIRECTIVE | SLF_INDENT_NOWARN, ifl);
+          } else {
+            cache_stream_append(active_rec, NULL, fid, fcurrent, fline, SLF_EMPTY | SLF_INDENT_NOWARN, ifl);
+          }
+        } else if ((iscommand==CMD_IF || iscommand==CMD_CONDFALSE) &&
+                   strstr((const char*)pline,"__addressof")!=NULL) {
+          cache_stream_append(active_rec, pline, fid, fcurrent, fline, SLF_DIRECTIVE | SLF_INDENT_NOWARN, ifl);
+        } else if (iscommand!=CMD_NONE) {
+          cache_stream_append(active_rec, NULL, fid, fcurrent, fline, SLF_EMPTY | SLF_INDENT_NOWARN, ifl);
+        }
+      }
+    }
     if (sc_status==statSECOND && freading
         && (iscommand==CMD_NONE || iscommand==CMD_EMPTYLINE || iscommand==CMD_DIRECTIVE))
     {
@@ -2621,6 +2749,24 @@ char *sc_tokens[] = {
          "-reference-", "-function-", "-native function-", "-nonnegative integer-"
        };
 
+static void update_cur_span(const unsigned char *tok_start,const unsigned char *tok_end)
+{
+  cur_span.file_id=diag_register_file(inpfname);
+  cur_span.line=fline;
+  if (!pline_was_expanded && tok_start>=pline && tok_end>=tok_start) {
+    cur_span.col_start=(int)(tok_start-pline)+1;
+    cur_span.col_end=(int)(tok_end-pline)+1;
+  } else {
+    cur_span.col_start=0;
+    cur_span.col_end=0;
+  }
+  cur_span.is_macro=pline_was_expanded;
+  cur_span.macro_file_id=-1;
+  cur_span.macro_line=0;
+  if (!pline_was_expanded)
+    cur_span.macro_name[0]='\0';
+}
+
 SC_FUNC int lex(cell *lexvalue,char **lexsym)
 {
   int i,toolong,newline,stringflags;
@@ -2667,11 +2813,13 @@ SC_FUNC int lex(cell *lexvalue,char **lexsym)
         stmtindent++;
   } /* if */
 
+  starttoken=lptr;      /* save start pointer for span & documentation string */
   i=tFIRST;
   tokptr=sc_tokens;
   while (i<=tMIDDLE) {  /* match multi-character operators */
     if (*lptr==**tokptr && match(*tokptr,FALSE)) {
       _lextok=i;
+      update_cur_span(starttoken,lptr);
       if (pc_docexpr)   /* optionally concatenate to documentation string */
         insert_autolist(*tokptr);
       return _lextok;
@@ -2682,6 +2830,7 @@ SC_FUNC int lex(cell *lexvalue,char **lexsym)
   while (i<=tLAST) {    /* match reserved words and compiler directives */
     if (*lptr==**tokptr && match(*tokptr,TRUE)) {
       _lextok=i;
+      update_cur_span(starttoken,lptr);
       errorset(sRESET,0); /* reset error flag (clear the "panic mode")*/
       if (pc_docexpr)   /* optionally concatenate to documentation string */
         insert_autolist(*tokptr);
@@ -2788,6 +2937,7 @@ SC_FUNC int lex(cell *lexvalue,char **lexsym)
     lptr+=1;            /* increase the "lptr" pointer */
   } /* if */
 
+  update_cur_span(starttoken,lptr);
   if (pc_docexpr) {     /* optionally concatenate to documentation string */
     char *docstr=(char*)malloc(((int)(lptr-starttoken)+1)*sizeof(char));
     if (docstr!=NULL) {
@@ -3278,6 +3428,11 @@ static void symbol_cache_add(symbol *sym)
   while (cache_sym->htnext!=NULL)
     cache_sym=cache_sym->htnext;
   cache_sym->htnext=sym;
+}
+
+SC_FUNC void sc_symbol_cache_add(symbol *sym)
+{
+  symbol_cache_add(sym);
 }
 
 static void symbol_cache_remove(symbol *sym)

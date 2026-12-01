@@ -299,15 +299,46 @@ static short lastfile;
   assert(errstart<=errline);
   va_start(argptr,number);
   if (errfname[0]=='\0') {
-    int start=(errstart==errline) ? -1 : errstart;
-    if (pc_error((int)number,msg,inpfname,start,errline,argptr)) {
-      if (outf!=NULL) {
-        pc_closeasm(outf,TRUE);
-        outf=NULL;
+    if (diag_is_modern_active(0) || diag_is_json_active(0)) {
+      char formatted[1024];
+      size_t flen;
+      diagnostic_t d;
+      vsnprintf(formatted,sizeof(formatted),msg,argptr);
+      flen=strlen(formatted);
+      while (flen>0 && (formatted[flen-1]=='\n' || formatted[flen-1]=='\r'))
+        formatted[--flen]='\0';
+      memset(&d,0,sizeof(d));
+      if (number>=100 && number<200)
+        d.severity=DIAG_SEV_FATAL;
+      else if (number>=200 && !errwarn)
+        d.severity=DIAG_SEV_WARNING;
+      else
+        d.severity=DIAG_SEV_ERROR;
+      d.code=(int)number;
+      d.message=formatted;
+      d.primary_span=cur_span;
+      if (d.primary_span.file_id<0 || d.primary_span.line!=errline) {
+        d.primary_span.file_id=diag_register_file(inpfname);
+        d.primary_span.line=errline;
+        d.primary_span.col_start=0;
+        d.primary_span.col_end=0;
+      }
+      d.note_count=diag_get_pending_notes(&d.notes);
+      diag_emit(&d);
+      diag_clear_pending_notes();
+    } else {
+      int start=(errstart==errline) ? -1 : errstart;
+      diag_clear_pending_notes();
+      if (pc_error((int)number,msg,inpfname,start,errline,argptr)) {
+        if (outf!=NULL) {
+          pc_closeasm(outf,TRUE);
+          outf=NULL;
+        } /* if */
+        longjmp(errbuf,3);        /* user abort */
       } /* if */
-      longjmp(errbuf,3);        /* user abort */
-    } /* if */
+    }
   } else {
+    diag_clear_pending_notes();
     FILE *fp=fopen(errfname,"a");
     if (fp!=NULL) {
       if (errstart>=0 && errstart!=errline)
@@ -321,7 +352,7 @@ static short lastfile;
   va_end(argptr);
 
   if ((number>=100 && number<200) || errnum>25){
-    if (errfname[0]=='\0') {
+    if (errfname[0]=='\0' && !diag_is_modern_active(0) && !diag_is_json_active(0)) {
       va_start(argptr,number);
       pc_error(0,"\nCompilation aborted.\n\n",NULL,0,0,argptr);
       va_end(argptr);
@@ -653,7 +684,7 @@ SC_FUNC int error_suggest(int number,const char *name,const char *name2,int type
 {
   char string[sNAMEMAX*2+2]; /* for "<automaton>:<state>" */
   const char *closest_name=NULL;
-  symbol *closest_sym;
+  symbol *closest_sym=NULL;
 
   /* don't bother finding the closest names on errors
    * that aren't going to be shown on the 1'st pass
@@ -699,6 +730,22 @@ SC_FUNC int error_suggest(int number,const char *name,const char *name2,int type
   } /* if */
 
   if (closest_name==NULL) {
+    error(number,name,name2);
+  } else if (diag_is_modern_active(errfname[0]!='\0') || diag_is_json_active(errfname[0]!='\0')) {
+    char help_buf[256];
+    diag_clear_pending_notes();
+    snprintf(help_buf,sizeof(help_buf),"did you mean \"%s\"?",closest_name);
+    diag_add_pending_note("help",help_buf,NULL,NULL);
+    if (type==estSYMBOL && closest_sym!=NULL && closest_sym->lnumber>0 && closest_sym->fnumber==fcurrent) {
+      source_span_t nspan;
+      char note_buf[256];
+      memset(&nspan,0,sizeof(nspan));
+      nspan.file_id=diag_register_file(inpfname);
+      nspan.line=closest_sym->lnumber;
+      nspan.macro_file_id=-1;
+      snprintf(note_buf,sizeof(note_buf),"\"%s\" was declared here",closest_name);
+      diag_add_pending_note("note",note_buf,&nspan,"declared here");
+    }
     error(number,name,name2);
   } else if (name2!=NULL) {
     error(makelong(number,1),name,name2,closest_name);

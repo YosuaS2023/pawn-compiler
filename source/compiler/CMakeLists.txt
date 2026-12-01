@@ -84,6 +84,12 @@ set(PAWNC_SRCS
   sc5.c
   sc6.c
   sc7.c
+  sc_cache.c
+  sc_cache.h
+  sc_diag.c
+  sc_diag.h
+  sc_pch.c
+  sc_pch.h
   sci18n.c
   sclist.c
   scmemfil.c
