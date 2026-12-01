@@ -1,0 +1,6 @@
+{
+  'test_type': 'runtime',
+  'output': """Hello, World! | String basic OK
+string_basic.amx returns 0""",
+  'should_fail': False
+}

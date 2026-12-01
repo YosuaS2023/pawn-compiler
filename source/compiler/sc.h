@@ -107,6 +107,7 @@ typedef struct s_arginfo {  /* function argument info */
   } defvalue;           /* default value, or pointer to default array */
   int defvalue_tag;     /* tag of the default value */
   char is_slice;        /* TRUE if this argument is a Go-style slice */
+  char is_string;       /* TRUE if this argument is a dynamic string */
 } arginfo;
 
 /*  Equate table, tagname table, library table */
@@ -260,6 +261,7 @@ typedef struct s_symbol {
 #define flagNAKED     0x10  /* function is naked */
 #define flagPREDEF    0x20  /* symbol is pre-defined; successor of uPREDEF */
 #define flagSLICE     0x40  /* symbol is a Go-style slice */
+#define flagSTRING    0x80  /* symbol is a dynamic string */
 
 #define uTAGOF    0x40  /* set in the "hasdefault" field of the arginfo struct */
 #define uSIZEOF   0x80  /* set in the "hasdefault" field of the arginfo struct */
@@ -284,6 +286,7 @@ typedef struct s_value {
   char boolresult;      /* boolean result for relational operators */
   cell *arrayidx;       /* last used array indices, for checking self assignment */
   char is_slice;        /* TRUE if expression is a Go-style slice */
+  char is_string;       /* TRUE if expression is a dynamic string */
 } value;
 
 /*  "while" statement queue (also used for "for" and "do - while" loops) */
@@ -990,6 +993,8 @@ SC_VDECL int emit_flags;
 SC_VDECL int emit_stgbuf_idx;
 SC_VDECL int sc_need_slice_rt;
 SC_VDECL int sc_slice_rt_injected;
+SC_VDECL int sc_last_expr_ident;
+SC_VDECL int sc_last_expr_is_string;
 SC_FUNC int plunge_slice_runtime(void);
 SC_FUNC int is_slice_runtime_file(void *f);
 SC_FUNC char *read_slice_runtime_line(unsigned char *line, int num);

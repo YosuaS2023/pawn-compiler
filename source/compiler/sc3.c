@@ -489,6 +489,91 @@ static int plnge(int *opstr,int opoff,int (*hier)(value *lval),value *lval,
     if (chkbitwise && count++>0 && bitwise_opercount!=0)
       error(212);
     opidx+=opoff;               /* add offset to index returned by nextop() */
+    if (op1[opidx]==ob_add && (lval->is_string || lval->ident==iARRAY || lval->ident==iREFARRAY)) {
+      if (lval->is_string) {
+        sc_need_slice_rt=TRUE;
+        pushreg(sPRI);
+        if (hier(&lval2))
+          rvalue(&lval2);
+        pushreg(sPRI);
+        call_slice_rt(lval2.is_string ? "__str_concat" : "__str_append_cstr",2);
+        clear_value(lval);
+        lval->ident=iEXPRESSION;
+        lval->is_string=TRUE;
+        continue;
+      } else {
+        /* C-string literal + dynamic string */
+        int stg_idx,stg_cidx;
+        stgget(&stg_idx,&stg_cidx);
+        pushreg(sPRI);
+        if (hier(&lval2))
+          rvalue(&lval2);
+        if (lval2.is_string) {
+          sc_need_slice_rt=TRUE;
+          pushreg(sPRI);
+          call_slice_rt("__str_cstr_concat",2);
+          clear_value(lval);
+          lval->ident=iEXPRESSION;
+          lval->is_string=TRUE;
+          continue;
+        } else {
+          stgdel(stg_idx,stg_cidx);
+          error(33,"-unknown-");
+          continue;
+        } /* if */
+      } /* if */
+    } /* if */
+    if ((op1[opidx]==ob_eq || op1[opidx]==ob_ne)
+        && (lval->is_string || lval->ident==iARRAY || lval->ident==iREFARRAY))
+    {
+      int is_neq=(op1[opidx]==ob_ne);
+      if (lval->is_string) {
+        pushreg(sPRI);
+        if (hier(&lval2))
+          rvalue(&lval2);
+        if (lval2.is_string || lval2.ident==iARRAY || lval2.ident==iREFARRAY) {
+          sc_need_slice_rt=TRUE;
+          pushreg(sPRI);
+          call_slice_rt(lval2.is_string ? "__str_eq" : "__str_eq_cstr",2);
+          if (is_neq)
+            lneg();
+          clear_value(lval);
+          lval->ident=iEXPRESSION;
+          lval->tag=pc_addtag("bool");
+          continue;
+        } else {
+          popreg(sALT);
+          if (is_neq) ob_ne(); else ob_eq();
+          clear_value(lval);
+          lval->ident=iEXPRESSION;
+          lval->tag=pc_addtag("bool");
+          continue;
+        } /* if */
+      } else {
+        pushreg(sPRI);
+        if (hier(&lval2))
+          rvalue(&lval2);
+        if (lval2.is_string) {
+          sc_need_slice_rt=TRUE;
+          popreg(sALT);
+          pushreg(sPRI);
+          pushreg(sALT);
+          call_slice_rt("__str_eq_cstr",2);
+          if (is_neq)
+            lneg();
+          clear_value(lval);
+          lval->ident=iEXPRESSION;
+          lval->tag=pc_addtag("bool");
+          continue;
+        } /* if */
+        popreg(sALT);
+        if (is_neq) ob_ne(); else ob_eq();
+        clear_value(lval);
+        lval->ident=iEXPRESSION;
+        lval->tag=pc_addtag("bool");
+        continue;
+      } /* if */
+    } /* if */
     plnge2(op1[opidx],hier,lval,&lval2);
     if (op1[opidx]==ob_and || op1[opidx]==ob_or)
       bitwise_opercount++;
@@ -731,6 +816,8 @@ SC_FUNC int expression(cell *val,int *tag,symbol **symptr,int chkfuncresult)
     *symptr=lval.sym;
   if (chkfuncresult)
     checkfunction(&lval);
+  sc_last_expr_ident=lval.ident;
+  sc_last_expr_is_string=lval.is_string;
   return lval.ident;
 }
 
@@ -925,6 +1012,33 @@ static int hier14(value *lval1)
 
   lval3=*lval1;         /* save symbol to enable storage of expresion result */
   lval1->arrayidx=org_arrayidx; /* restore array index pointer */
+  if (lval1->is_string && (oper==NULL || oper==ob_add)) {
+    sc_need_slice_rt=TRUE;
+    if (oper==ob_add) {
+      rvalue(lval1);
+      pushreg(sPRI);
+      if (hier14(&lval2))
+        rvalue(&lval2);
+      pushreg(sPRI);
+      call_slice_rt(lval2.is_string ? "__str_concat" : "__str_append_cstr",2);
+    } else {
+      if (hier14(&lval2))
+        rvalue(&lval2);
+      if (!lval2.is_string && (lval2.ident==iARRAY || lval2.ident==iREFARRAY)) {
+        pushreg(sPRI);
+        call_slice_rt("__str_from_cstr",1);
+      } /* if */
+    } /* if */
+    store(&lval3);
+    clear_value(lval1);
+    lval1->ident=iEXPRESSION;
+    lval1->is_string=TRUE;
+    if (lval3.sym!=NULL)
+      markusage(lval3.sym,uWRITTEN);
+    pc_sideeffect=TRUE;
+    bitwise_opercount=bwcount;
+    return FALSE;
+  } /* if */
   if (lval1->ident==iARRAYCELL || lval1->ident==iARRAYCHAR
       || lval1->ident==iARRAY || lval1->ident==iREFARRAY)
   {
@@ -1690,29 +1804,31 @@ restart:
   sym=cursym;
   if (matchtoken('[') || matchtoken('{') || matchtoken('(')) {
     tok=tokeninfo(&val,&st);    /* get token read by matchtoken() */
-    if (lval1->is_slice && tok=='[') {
+    if ((lval1->is_slice || lval1->is_string) && tok=='[') {
       int elem_tag = lval1->tag;
+      int was_string = lval1->is_string;
       sc_need_slice_rt = TRUE;
       if (lvalue)
-        rvalue(lval1);          /* load slice handle into PRI */
-      pushreg(sPRI);            /* push slice handle */
+        rvalue(lval1);          /* load slice/string handle into PRI */
+      pushreg(sPRI);            /* push handle */
       if (matchtoken(':')) {
         /* s[:high] or s[:] */
         ldconst(0, sPRI);
         pushreg(sPRI);          /* low = 0 */
         if (matchtoken(']')) {
-          call_slice_rt("__slice_sub_end", 2);
+          call_slice_rt(was_string ? "__str_sub_end" : "__slice_sub_end", 2);
         } else {
           if (hier14(&lval2))
             rvalue(&lval2);
           needtoken(']');
           pushreg(sPRI);
-          call_slice_rt("__slice_sub", 3);
+          call_slice_rt(was_string ? "__str_sub" : "__slice_sub", 3);
         } /* if */
         clear_value(lval1);
         lval1->ident = iEXPRESSION;
         lval1->tag = elem_tag;
-        lval1->is_slice = TRUE;
+        lval1->is_slice = (char)!was_string;
+        lval1->is_string = (char)was_string;
         lvalue = FALSE;
         cursym = NULL;
         goto restart;
@@ -1723,18 +1839,19 @@ restart:
         /* s[low:high] or s[low:] */
         pushreg(sPRI);          /* low */
         if (matchtoken(']')) {
-          call_slice_rt("__slice_sub_end", 2);
+          call_slice_rt(was_string ? "__str_sub_end" : "__slice_sub_end", 2);
         } else {
           if (hier14(&lval2))
             rvalue(&lval2);
           needtoken(']');
           pushreg(sPRI);
-          call_slice_rt("__slice_sub", 3);
+          call_slice_rt(was_string ? "__str_sub" : "__slice_sub", 3);
         } /* if */
         clear_value(lval1);
         lval1->ident = iEXPRESSION;
         lval1->tag = elem_tag;
-        lval1->is_slice = TRUE;
+        lval1->is_slice = (char)!was_string;
+        lval1->is_string = (char)was_string;
         lvalue = FALSE;
         cursym = NULL;
         goto restart;
@@ -1746,6 +1863,7 @@ restart:
       lval1->ident = iARRAYCELL;
       lval1->tag = elem_tag;
       lval1->is_slice = FALSE;
+      lval1->is_string = FALSE;
       lval1->sym = cursym;
       return TRUE;
     } /* if */
@@ -2022,6 +2140,7 @@ static int primary(value *lval)
       lval->ident=sym->ident;
       lval->tag=sym->tag;
       lval->is_slice=(char)((sym->flags & flagSLICE)!=0);
+      lval->is_string=(char)((sym->flags & flagSTRING)!=0);
       if (sym->ident==iARRAY || sym->ident==iREFARRAY) {
         address(sym,sPRI);  /* get starting address in primary register */
         return FALSE;       /* return 0 for array (not lvalue) */
@@ -2045,6 +2164,7 @@ static int primary(value *lval)
         lval->ident=sym->ident;
         lval->tag=sym->tag;
         lval->is_slice=(char)((sym->flags & flagSLICE)!=0);
+        lval->is_string=(char)((sym->flags & flagSTRING)!=0);
         if (sym->ident==iARRAY || sym->ident==iREFARRAY) {
           address(sym,sPRI);    /* get starting address in primary register */
           return FALSE;         /* return 0 for array (not lvalue) */
@@ -2053,6 +2173,21 @@ static int primary(value *lval)
         } /* if */
       } /* if */
     } else {
+      if (strcmp(st,"string")==0 && matchtoken('(')) {
+        value vs;
+        sc_need_slice_rt=TRUE;
+        if (hier14(&vs))
+          rvalue(&vs);
+        needtoken(')');
+        if (!vs.is_string) {
+          pushreg(sPRI);
+          call_slice_rt("__str_from_cstr",1);
+        } /* if */
+        lval->ident=iEXPRESSION;
+        lval->tag=0;
+        lval->is_string=TRUE;
+        return FALSE;
+      } /* if */
       if (strcmp(st,"nil")==0) {
         ldconst(0,sPRI);
         lval->ident=iCONSTEXPR;
@@ -2123,7 +2258,7 @@ static int primary(value *lval)
         value vs;
         int is_lv=hier14(&vs);
         needtoken(')');
-        if (vs.is_slice) {
+        if (vs.is_slice || vs.is_string) {
           sc_need_slice_rt=TRUE;
           if (is_lv)
             rvalue(&vs);
@@ -2239,6 +2374,7 @@ static void clear_value(value *lval)
   lval->ident=0;
   lval->boolresult=FALSE;
   lval->is_slice=FALSE;
+  lval->is_string=FALSE;
   /* do not clear lval->arrayidx, it is preset in hier14() */
   /* do not clear lval->cmptag */
 }
@@ -2360,6 +2496,7 @@ static int nesting=0;
     lval_result->sym=symret;
   } else {
     lval_result->is_slice=(char)((sym->flags & flagSLICE)!=0);
+    lval_result->is_string=(char)((sym->flags & flagSTRING)!=0);
   } /* if */
   locheap=decl_heap;
 
@@ -2484,7 +2621,13 @@ static int nesting=0;
           break;
         case iVARARGS:
           /* always pass by reference */
-          if (lval.ident==iVARIABLE || lval.ident==iREFERENCE) {
+          if (lval.is_string) {
+            sc_need_slice_rt=TRUE;
+            if (lvalue)
+              rvalue(&lval);
+            pushreg(sPRI);
+            call_slice_rt("__str_cstr",1);
+          } else if (lval.ident==iVARIABLE || lval.ident==iREFERENCE) {
             assert(lval.sym!=NULL);
             if ((lval.sym->usage & uCONST)!=0 && (arg[argidx].usage & uCONST)==0) {
               /* treat a "const" variable passed to a function with a non-const
@@ -2525,11 +2668,19 @@ static int nesting=0;
             append_constval(&taglst,arg[argidx].name,lval.tag,0);
           break;
         case iVARIABLE:
-          if (lval.ident==iLABEL || lval.ident==iFUNCTN || lval.ident==iREFFUNC
-              || lval.ident==iARRAY || lval.ident==iREFARRAY)
-            error(35,argidx+1);   /* argument type mismatch */
-          if (lvalue)
-            rvalue(&lval);        /* get value (direct or indirect) */
+          if (arg[argidx].is_string && !lval.is_string
+              && (lval.ident==iARRAY || lval.ident==iREFARRAY))
+          {
+            sc_need_slice_rt=TRUE;
+            pushreg(sPRI);
+            call_slice_rt("__str_from_cstr",1);
+          } else {
+            if (lval.ident==iLABEL || lval.ident==iFUNCTN || lval.ident==iREFFUNC
+                || lval.ident==iARRAY || lval.ident==iREFARRAY)
+              error(35,argidx+1); /* argument type mismatch */
+            if (lvalue)
+              rvalue(&lval);      /* get value (direct or indirect) */
+          } /* if */
           /* otherwise, the expression result is already in PRI */
           assert(arg[argidx].numtags>0);
           check_userop(NULL,lval.tag,arg[argidx].tags[0],2,NULL,&lval.tag);
@@ -2562,6 +2713,15 @@ static int nesting=0;
             markusage(lval.sym,uWRITTEN);
           break;
         case iREFARRAY:
+          if (lval.is_string) {
+            sc_need_slice_rt=TRUE;
+            if (lvalue)
+              rvalue(&lval);
+            pushreg(sPRI);
+            call_slice_rt("__str_cstr",1);
+            argidx++;
+            break;
+          } /* if */
           if (lval.ident!=iARRAY && lval.ident!=iREFARRAY
               && lval.ident!=iARRAYCELL)
           {

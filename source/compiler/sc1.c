@@ -86,6 +86,7 @@ static void about(void);
 static void setconstants(void);
 static void setstringconstants(void);
 static int sc_pending_slice = FALSE;
+static int sc_pending_string = FALSE;
 
 static void parse(void);
 static void dumplits(void);
@@ -2049,6 +2050,7 @@ static void declfuncvar(int fpublic,int fstatic,int fstock,int fconst)
 
   tag=pc_addtag(NULL);
   sc_pending_slice=FALSE;
+  sc_pending_string=FALSE;
   if (matchtoken('[')) {
     needtoken(']');
     sc_pending_slice=TRUE;
@@ -2057,6 +2059,17 @@ static void declfuncvar(int fpublic,int fstatic,int fstock,int fconst)
       tag=pc_addtag(NULL);
   } /* if */
   tok=lex(&val,&str);
+  if (tok==tSYMBOL && !sc_pending_slice && strcmp(str,"string")==0) {
+    if (matchtoken(tSYMBOL)) {
+      lexpush();
+      sc_pending_string=TRUE;
+      sc_need_slice_rt=TRUE;
+      tok=lex(&val,&str);
+    } else {
+      strcpy(name,"string");
+      str=name;
+    } /* if */
+  } /* if */
   /* if we arrived here, this may not be a declaration of a native function
    * or variable
    */
@@ -2101,7 +2114,7 @@ static void declfuncvar(int fpublic,int fstatic,int fstock,int fconst)
  */
 static void declglb(char *firstname,int firsttag,int fpublic,int fstatic,int fstock,int fconst)
 {
-  int ident,tag,ispublic,is_slice;
+  int ident,tag,ispublic,is_slice,is_string;
   int idxtag[sDIMEN_MAX];
   char name[sNAMEMAX+1];
   cell val,size,cidx;
@@ -2130,9 +2143,12 @@ static void declglb(char *firstname,int firsttag,int fpublic,int fstatic,int fst
       tag=firsttag;
       is_slice=sc_pending_slice;
       sc_pending_slice=FALSE;
+      is_string=sc_pending_string;
+      sc_pending_string=FALSE;
       firstname=NULL;
     } else {
       is_slice=FALSE;
+      is_string=FALSE;
       tag=pc_addtag(NULL);
       if (matchtoken('[')) {
         needtoken(']');
@@ -2143,6 +2159,17 @@ static void declglb(char *firstname,int firsttag,int fpublic,int fstatic,int fst
       } /* if */
       if (lex(&val,&str)!=tSYMBOL)      /* read in (new) token */
         error_suggest(20,str,NULL,estSYMBOL,esfFUNCTION);   /* invalid symbol name */
+      if (!is_slice && strcmp(str,"string")==0) {
+        if (matchtoken(tSYMBOL)) {
+          lexpush();
+          is_string=TRUE;
+          sc_need_slice_rt=TRUE;
+          lex(&val,&str);
+        } else {
+          strcpy(name,"string");
+          str=name;
+        } /* if */
+      } /* if */
       assert(strlen(str)<=sNAMEMAX);
       strcpy(name,str);                 /* save symbol name */
     } /* if */
@@ -2226,7 +2253,33 @@ static void declglb(char *firstname,int firsttag,int fpublic,int fstatic,int fst
       litidx=0;         /* global initial data is dumped, so restart at zero */
     } /* if */
     assert(litidx==0);  /* literal queue should be empty (again) */
-    initials(ident,tag,&size,dim,numdim,enumroot);/* stores values in the literal queue */
+    {
+      int handled_glb_str=FALSE;
+      cell glb_str_var_offset=0;
+      if (is_string && matchtoken('=')) {
+        if (matchtoken(tSTRING)) {
+          int slen=litidx-1;
+          if (slen<=0) {
+            litidx=0;
+            litadd(0);
+            size=1;
+          } else {
+            cell data_addr=glb_declared*(cell)sizeof(cell);
+            cell hdr_addr=(glb_declared+litidx)*(cell)sizeof(cell);
+            litadd(data_addr);
+            litadd(slen);
+            litadd(slen);
+            glb_str_var_offset=litidx;
+            litadd(hdr_addr);
+            size=litidx;
+          } /* if */
+          handled_glb_str=TRUE;
+        } else {
+          lexpush();
+        } /* if */
+      } /* if */
+      if (!handled_glb_str)
+        initials(ident,tag,&size,dim,numdim,enumroot);/* stores values in the literal queue */
     assert(size>=litidx);
     if (numdim==1)
       dim[0]=(int)size;
@@ -2321,13 +2374,14 @@ static void declglb(char *firstname,int firsttag,int fpublic,int fstatic,int fst
         } /* if */
       } /* if */
     } else {
-      address=sizeof(cell)*glb_declared;
+      address=sizeof(cell)*(glb_declared+glb_str_var_offset);
       glb_incr=(int)size;
     } /* if */
-    if (address==sizeof(cell)*glb_declared) {
+    if (address==sizeof(cell)*(glb_declared+glb_str_var_offset)) {
       dumplits();       /* dump the literal queue */
       dumpzero((int)size-litidx);
     } /* if */
+    } /* block */
     litidx=0;
     if (sym==NULL) {    /* define only if not yet defined */
       sym=addvariable(name,address,ident,sGLOBAL,tag,dim,numdim,idxtag,0);
@@ -2343,6 +2397,8 @@ static void declglb(char *firstname,int firsttag,int fpublic,int fstatic,int fst
     assert(sym!=NULL);
     if (is_slice)
       sym->flags|=flagSLICE;
+    if (is_string)
+      sym->flags|=flagSTRING;
     sc_curstates=0;
     if (ispublic)
       sym->usage|=uPUBLIC;
@@ -2375,7 +2431,7 @@ static void declglb(char *firstname,int firsttag,int fpublic,int fstatic,int fst
  */
 static int declloc(int fstatic)
 {
-  int ident,tag,is_slice;
+  int ident,tag,is_slice,is_string;
   int idxtag[sDIMEN_MAX];
   char name[sNAMEMAX+1];
   symbol *sym;
@@ -2395,6 +2451,7 @@ static int declloc(int fstatic)
     size=1;
     numdim=0;                           /* no dimensions */
     is_slice=FALSE;
+    is_string=FALSE;
     tag=pc_addtag(NULL);
     if (matchtoken('[')) {
       needtoken(']');
@@ -2408,6 +2465,18 @@ static int declloc(int fstatic)
       return 0;                         /* ...and quit */
     } /* if */
     tokeninfo(&val,&str);
+    if (!is_slice && strcmp(str,"string")==0) {
+      if (matchtoken(tSYMBOL)) {
+        lexpush();
+        is_string=TRUE;
+        sc_need_slice_rt=TRUE;
+        needtoken(tSYMBOL);
+        tokeninfo(&val,&str);
+      } else {
+        strcpy(name,"string");
+        str=name;
+      } /* if */
+    } /* if */
     assert(strlen(str)<=sNAMEMAX);
     strcpy(name,str);                   /* save symbol name */
     if (name[0]==PUBLIC_CHAR)
@@ -2481,6 +2550,8 @@ static int declloc(int fstatic)
     assert(sym!=NULL);          /* we declared it, it must be there */
     if (is_slice)
       sym->flags|=flagSLICE;
+    if (is_string)
+      sym->flags|=flagSTRING;
     if (fconst)
       sym->usage|=uCONST;
     if (!fstatic) {             /* static variables already initialized */
@@ -2491,7 +2562,18 @@ static int declloc(int fstatic)
         if (matchtoken('=')) {
           sym->usage &= ~uDEFINE;   /* temporarily mark the variable as undefined to prevent
                                      * possible self-assignment through its initialization expression */
-          doexpr(FALSE,FALSE,FALSE,FALSE,&ctag,NULL,TRUE);
+          doexpr(FALSE,FALSE,is_string,FALSE,&ctag,NULL,TRUE);
+          if (is_string && !sc_last_expr_is_string
+              && (sc_last_expr_ident==iARRAY || sc_last_expr_ident==iREFARRAY)) {
+            symbol *rtsym=findglb("__str_from_cstr",sGLOBAL);
+            pushreg(sPRI);
+            pushval(sizeof(cell));
+            if (rtsym!=NULL && rtsym->ident==iFUNCTN) {
+              ffcall(rtsym,NULL,1);
+              if (sc_status!=statSKIP)
+                markusage(rtsym,uREAD);
+            } /* if */
+          } /* if */
           sym->usage |= uDEFINE;
           explicit_init=TRUE;
         } else {
@@ -3838,6 +3920,7 @@ static int newfunc(char *firstname,int firsttag,int fpublic,int fstatic,int stoc
   symbol *sym,*lvar,*depend;
   int argcnt,tok,tag,funcline,i;
   int is_slice_ret=FALSE;
+  int is_string_ret=FALSE;
   int opertok,opererror;
   char symbolname[sNAMEMAX+1];
   char *str;
@@ -3860,6 +3943,8 @@ static int newfunc(char *firstname,int firsttag,int fpublic,int fstatic,int stoc
     tag=firsttag;
     is_slice_ret=sc_pending_slice;
     sc_pending_slice=FALSE;
+    is_string_ret=sc_pending_string;
+    sc_pending_string=FALSE;
   } else {
     tag= (firsttag>=0) ? firsttag : pc_addtag(NULL);
     if (matchtoken('[')) {
@@ -3870,6 +3955,17 @@ static int newfunc(char *firstname,int firsttag,int fpublic,int fstatic,int stoc
         tag=pc_addtag(NULL);
     } /* if */
     tok=lex(&val,&str);
+    if (tok==tSYMBOL && !is_slice_ret && strcmp(str,"string")==0) {
+      if (matchtoken(tSYMBOL)) {
+        lexpush();
+        is_string_ret=TRUE;
+        sc_need_slice_rt=TRUE;
+        tok=lex(&val,&str);
+      } else {
+        strcpy(symbolname,"string");
+        str=symbolname;
+      } /* if */
+    } /* if */
     assert(!fpublic);
     if (tok==tNATIVE || (tok==tPUBLIC && stock))
       error(42);                /* invalid combination of class specifiers */
@@ -3904,6 +4000,8 @@ static int newfunc(char *firstname,int firsttag,int fpublic,int fstatic,int stoc
     return TRUE;                /* it was recognized as a function declaration, but not as a valid one */
   if (is_slice_ret)
     sym->flags|=flagSLICE;
+  if (is_string_ret)
+    sym->flags|=flagSTRING;
   if (fpublic)
     sym->usage|=uPUBLIC;
   if (fstatic)
@@ -4074,6 +4172,8 @@ static int argcompare(arginfo *a1,arginfo *a2)
     result= a1->numtags==a2->numtags;       /* tags (number and names) */
   if (result)
     result= a1->is_slice==a2->is_slice;     /* slice flag */
+  if (result)
+    result= a1->is_string==a2->is_string;   /* string flag */
   for (i=0; result && i<a1->numtags; i++)
     result= a1->tags[i]==a2->tags[i];
   if (result)
@@ -4122,7 +4222,7 @@ static int declargs(symbol *sym,int chkshadow)
   cell val;
   arginfo arg, *arglist;
   char name[sNAMEMAX+1];
-  int ident,fpublic,fconst,is_slice;
+  int ident,fpublic,fconst,is_slice,is_string;
   int idx;
 
   /* if the function is already defined earlier, get the number of arguments
@@ -4137,6 +4237,7 @@ static int declargs(symbol *sym,int chkshadow)
   numtags=0;
   fconst=FALSE;
   is_slice=FALSE;
+  is_string=FALSE;
   fpublic= (sym->usage & uPUBLIC)!=0;
   /* the '(' parantheses has already been parsed */
   if (!matchtoken(')')){
@@ -4187,6 +4288,18 @@ static int declargs(symbol *sym,int chkshadow)
         sc_need_slice_rt=TRUE;
         break;
       case tSYMBOL:
+        if (!is_slice && !is_string && strcmp(ptr,"string")==0) {
+          if (matchtoken(tSYMBOL)) {
+            lexpush();
+            is_string=TRUE;
+            sc_need_slice_rt=TRUE;
+            tok=tLABEL; /* continue loop to parse parameter name */
+            break;
+          } else {
+            strcpy(name,"string");
+            ptr=name;
+          } /* if */
+        } /* if */
         if (argcnt>=sMAXARGS)
           error(45);                    /* too many function arguments */
         strcpy(name,ptr);               /* save symbol name */
@@ -4195,6 +4308,7 @@ static int declargs(symbol *sym,int chkshadow)
         if (numtags==0)
           tags[numtags++]=0;            /* default tag */
         sc_pending_slice=is_slice;
+        sc_pending_string=is_string;
         /* Stack layout:
          *   base + 0*sizeof(cell)  == previous "base"
          *   base + 1*sizeof(cell)  == function return address
@@ -4230,6 +4344,7 @@ static int declargs(symbol *sym,int chkshadow)
         numtags=0;
         fconst=FALSE;
         is_slice=FALSE;
+        is_string=FALSE;
         break;
       case tELLIPS:
         if (ident!=iVARIABLE)
@@ -4333,7 +4448,9 @@ static void doarg(char *name,int ident,int offset,int tags[],int numtags,
   arg->numdim=0;
   arg->is_slice=(char)sc_pending_slice;
   sc_pending_slice=FALSE;
-  if (!arg->is_slice && matchtoken('[')) {
+  arg->is_string=(char)sc_pending_string;
+  sc_pending_string=FALSE;
+  if (!arg->is_slice && !arg->is_string && matchtoken('[')) {
     if (ident==iREFERENCE)
       error(67,name);           /* illegal declaration ("&name[]" is unsupported) */
     do {
@@ -4434,6 +4551,8 @@ static void doarg(char *name,int ident,int offset,int tags[],int numtags,
                        arg->dim,arg->numdim,arg->idxtag,0);
     if (arg->is_slice)
       argsym->flags|=flagSLICE;
+    if (arg->is_string)
+      argsym->flags|=flagSTRING;
     if (fpublic) {
       argsym->usage|=uREAD;     /* arguments of public functions are always "used" */
       if(argsym->ident==iREFARRAY || argsym->ident==iREFERENCE)
@@ -6382,6 +6501,18 @@ static void doswitch(void)
   endtok= matchtoken('(') ? ')' : tDO;
   ident=doexpr(TRUE,FALSE,TRUE,FALSE,NULL,NULL,TRUE);/* evaluate switch expression */
   needtoken(endtok);
+  if (sc_last_expr_is_string) {
+    symbol *rtsym=findglb("__str_cstr",sGLOBAL);
+    pushreg(sPRI);
+    pushval(sizeof(cell));
+    if (rtsym!=NULL && rtsym->ident==iFUNCTN) {
+      ffcall(rtsym,NULL,1);
+      if (sc_status!=statSKIP)
+        markusage(rtsym,uREAD);
+    } /* if */
+    doswitch_string();
+    return;
+  } /* if */
   if (ident==iARRAY || ident==iREFARRAY) {
     doswitch_string();
     return;
@@ -8128,7 +8259,17 @@ static void doreturn(void)
     rettype|=uRETVALUE;                 /* function returns a value */
     /* check tagname with function tagname */
     check_tagmismatch(curfunc->tag,tag,TRUE,-1);
-    if (ident==iARRAY || ident==iREFARRAY) {
+    if ((curfunc->flags & flagSTRING)!=0 && !sc_last_expr_is_string
+        && (ident==iARRAY || ident==iREFARRAY)) {
+      symbol *rtsym=findglb("__str_from_cstr",sGLOBAL);
+      pushreg(sPRI);
+      pushval(sizeof(cell));
+      if (rtsym!=NULL && rtsym->ident==iFUNCTN) {
+        ffcall(rtsym,NULL,1);
+        if (sc_status!=statSKIP)
+          markusage(rtsym,uREAD);
+      } /* if */
+    } else if (ident==iARRAY || ident==iREFARRAY) {
       int dim[sDIMEN_MAX],numdim=0;
       cell arraysize;
       if (sym==NULL) {
