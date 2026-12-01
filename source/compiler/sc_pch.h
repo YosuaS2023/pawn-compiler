@@ -32,6 +32,8 @@ void pch_capture_pass1_state(void);
 pass_stream_t *pch_get_pass2_stream(void);
 void pch_begin_pass2_replay(void);
 void pch_restore_pass2_subst(void);
+void pch_seek_pass1_checkpoint(void *inpf_org_handle, int *out_fline);
+int  pch_restore_for_reparse(void *inpf_org_handle, int *out_fline);
 int  pch_resume_after_pass2_replay(void *inpf_org_handle, char *inpfname_buf, const char *main_src, int *out_fline);
 
 /* Save .pch to disk at end of successful compile */

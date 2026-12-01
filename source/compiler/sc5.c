@@ -754,3 +754,17 @@ SC_FUNC int error_suggest(int number,const char *name,const char *name2,int type
   } /* if */
   return 0;
 }
+
+SC_FUNC void sc_get_warnstack_disable(unsigned char *out_buf, size_t len)
+{
+  size_t n = sizeof(warnstack.disable);
+  if (len < n) n = len;
+  memcpy(out_buf, warnstack.disable, n);
+}
+
+SC_FUNC void sc_set_warnstack_disable(const unsigned char *in_buf, size_t len)
+{
+  size_t n = sizeof(warnstack.disable);
+  if (len < n) n = len;
+  memcpy(warnstack.disable, in_buf, n);
+}

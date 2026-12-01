@@ -34,6 +34,13 @@ extern stringpair *sclist_get_alias_head(void);
 extern stringlist *sclist_get_dbgstrings(void);
 extern void        sclist_insert_dbgstring_raw(const char *str);
 extern void        sc_symbol_cache_add(symbol *sym);
+extern void        sc_get_warnstack_disable(unsigned char *out_buf, size_t len);
+extern void        sc_set_warnstack_disable(const unsigned char *in_buf, size_t len);
+extern void       *sc_statelist_get_head(void);
+extern void        sc_statelist_get_node(const void *node, const void **next_out,
+                                         int *fsa_out, int *listid_out,
+                                         const int **states_out, int *numstates_out);
+extern void        sc_statelist_append_raw(int fsa, int listid, const int *states, int numstates);
 
 /* -------------------------------------------------------------------------
  * Dynamic Growable Byte Buffer for Serialization
@@ -169,6 +176,16 @@ static int           g_pch_dep_count = 0;
 static size_t        g_pch_subst_offset = 0;
 static short         g_pch_saved_fnumber = 0;
 static int           g_pch_pre_dep_count = 0;
+static uint8_t       g_pch_warn_disable[32];
+static int           g_pch_has_warn = 0;
+
+typedef struct s_pch_func_save {
+    symbol *sym;
+    short   orig_usage;
+} pch_func_save_t;
+
+static pch_func_save_t *g_pch_funcs = NULL;
+static int              g_pch_func_count = 0;
 
 extern int cache_get_dep_count(void);
 
@@ -194,6 +211,9 @@ void pch_shutdown(void)
     free(g_pch_deps);
     g_pch_deps = NULL;
     g_pch_dep_count = 0;
+    free(g_pch_funcs);
+    g_pch_funcs = NULL;
+    g_pch_func_count = 0;
 }
 
 int pch_is_loaded(void)      { return g_pch_loaded; }
@@ -504,6 +524,37 @@ void pch_capture_pass1_state(void)
     buf_write(b, sc_namespace_lens, sizeof(sc_namespace_lens));
     buf_write_i32(b, sc_using_ns_count);
     buf_write(b, sc_using_ns, sizeof(sc_using_ns));
+    {
+        uint8_t wbuf[32];
+        memset(wbuf, 0, sizeof(wbuf));
+        sc_get_warnstack_disable(wbuf, sizeof(wbuf));
+        buf_write(b, wbuf, sizeof(wbuf));
+    }
+
+    /* statelist_tab */
+    {
+        const void *node;
+        uint32_t sl_cnt = 0;
+        for (node = sc_statelist_get_head(); node != NULL; ) {
+            const void *nxt = NULL;
+            sc_statelist_get_node(node, &nxt, NULL, NULL, NULL, NULL);
+            sl_cnt++;
+            node = nxt;
+        }
+        buf_write_u32(b, sl_cnt);
+        for (node = sc_statelist_get_head(); node != NULL; ) {
+            const void *nxt = NULL;
+            int fsa = 0, lid = 0, nst = 0;
+            const int *sts = NULL;
+            sc_statelist_get_node(node, &nxt, &fsa, &lid, &sts, &nst);
+            buf_write_i32(b, fsa);
+            buf_write_i32(b, lid);
+            buf_write_i32(b, nst);
+            if (nst > 0 && sts != NULL)
+                buf_write(b, sts, (size_t)nst * sizeof(int));
+            node = nxt;
+        }
+    }
 
     free(sym_arr);
 }
@@ -752,6 +803,10 @@ int pch_restore_pass1_state(void *inpf_org_handle, char *inpfname_buf, int *out_
                 for (int r = 0; r < rcnt; r++) {
                     if (!buf_read_i32(b, &refer_idx[s][r])) return 0;
                 }
+            } else {
+                sym->numrefers = 1;
+                sym->refer = (symbol **)calloc(1, sizeof(symbol *));
+                if (!sym->refer) return 0;
             }
         }
 
@@ -760,9 +815,17 @@ int pch_restore_pass1_state(void *inpf_org_handle, char *inpfname_buf, int *out_
         sc_symbol_cache_add(sym);
     }
 
-    /* Resolve symbol pointer indices */
+    /* Resolve symbol pointer indices & save pre-checkpoint iFUNCTN usage for reparse */
+    free(g_pch_funcs);
+    g_pch_funcs = (sym_count > 0) ? (pch_func_save_t *)malloc((size_t)sym_count * sizeof(pch_func_save_t)) : NULL;
+    g_pch_func_count = 0;
     for (int s = 0; s < sym_count; s++) {
         symbol *sym = sym_arr[s];
+        if (sym->ident == iFUNCTN && (sym->usage & uNATIVE) == 0 && g_pch_funcs != NULL) {
+            g_pch_funcs[g_pch_func_count].sym = sym;
+            g_pch_funcs[g_pch_func_count].orig_usage = sym->usage;
+            g_pch_func_count++;
+        }
         if (parent_idx[s] >= 0 && parent_idx[s] < sym_count)
             sym->parent = sym_arr[parent_idx[s]];
         if (child_idx[s] >= 0 && child_idx[s] < sym_count)
@@ -824,6 +887,30 @@ int pch_restore_pass1_state(void *inpf_org_handle, char *inpfname_buf, int *out_
             sc_namespace[sNAMEMAX] = '\0';
             free(ns_str);
         }
+        if (buf_read(b, g_pch_warn_disable, sizeof(g_pch_warn_disable))) {
+            g_pch_has_warn = 1;
+            sc_set_warnstack_disable(g_pch_warn_disable, sizeof(g_pch_warn_disable));
+        }
+        {
+            uint32_t sl_cnt = 0, si;
+            if (buf_read_u32(b, &sl_cnt) && sl_cnt <= 200000) {
+                for (si = 0; si < sl_cnt; si++) {
+                    int32_t fsa = 0, lid = 0, nst = 0;
+                    int *sts = NULL;
+                    if (!buf_read_i32(b, &fsa) || !buf_read_i32(b, &lid) || !buf_read_i32(b, &nst) || nst < 0 || nst > 65536)
+                        return 0;
+                    if (nst > 0) {
+                        sts = (int *)malloc((size_t)nst * sizeof(int));
+                        if (!sts || !buf_read(b, sts, (size_t)nst * sizeof(int))) {
+                            free(sts);
+                            return 0;
+                        }
+                    }
+                    sc_statelist_append_raw(fsa, lid, sts, nst);
+                    free(sts);
+                }
+            }
+        }
     }
 
     /* Seek inpf_org to right after checkpoint line (immune to Windows text-mode fgetpos quirks) */
@@ -842,12 +929,214 @@ int pch_restore_pass1_state(void *inpf_org_handle, char *inpfname_buf, int *out_
     return 1;
 }
 
+int pch_restore_for_reparse(void *inpf_org_handle, int *out_fline)
+{
+    int i;
+    pch_buf_t *b = &g_pch_pass1_buf;
+    int present = 0;
+    int32_t curlib_idx = -1;
+    uint32_t cnt = 0;
+    int32_t dbg_cnt = 0, lit_cnt = 0, sym_count = 0;
+
+    if (!g_pch_loaded || b->data == NULL || b->len == 0)
+        return 0;
+
+    /* 1. Restore orig_usage on all pre-checkpoint functions preserved by delete_symbols(..., FALSE) */
+    for (i = 0; i < g_pch_func_count; i++) {
+        if (g_pch_funcs[i].sym != NULL)
+            g_pch_funcs[i].sym->usage = g_pch_funcs[i].orig_usage;
+    }
+
+    /* 2. Re-restore consttables, substpair, alias_tab, dbgstrings, litq, and iCONSTEXPR symbols */
+    b->pos = 0;
+    if (!read_constlist(b, &tagname_tab, &present)) return 0;
+    if (!read_constlist(b, &libname_tab, &present)) return 0;
+    if (!read_constlist(b, &sc_automaton_tab, &present)) return 0;
+    if (!read_constlist(b, &sc_state_tab, &present)) return 0;
+    if (!buf_read_i32(b, &curlib_idx)) return 0;
+    curlibrary = get_const_by_index(&libname_tab, curlib_idx);
+
+    pch_restore_pass2_subst();
+
+    if (!buf_read_i32(b, &dbg_cnt) || dbg_cnt < 0 || dbg_cnt > 200000) return 0;
+    for (int d = 0; d < dbg_cnt; d++) {
+        char *ds = NULL;
+        if (!buf_read_str_alloc(b, &ds)) { free(ds); return 0; }
+        sclist_insert_dbgstring_raw(ds ? ds : "");
+        free(ds);
+    }
+    if (!buf_read_i32(b, &lit_cnt) || lit_cnt < 0) return 0;
+    while (lit_cnt > litmax) {
+        litmax *= 2;
+        litq = (cell *)realloc(litq, (size_t)litmax * sizeof(cell));
+        if (!litq) return 0;
+    }
+    litidx = lit_cnt;
+    if (lit_cnt > 0 && !buf_read(b, litq, (size_t)lit_cnt * sizeof(cell))) return 0;
+
+    if (!buf_read_i32(b, &sym_count) || sym_count < 0 || sym_count > 500000) return 0;
+    symbol *tail = &glbtab;
+    while (tail->next != NULL)
+        tail = tail->next;
+
+    for (int s = 0; s < sym_count; s++) {
+        char *nm = NULL, *doc = NULL;
+        cell addr = 0, codeaddr = 0;
+        uint8_t vc = 0, id = 0, fl = 0, xkind = 0, dkind = 0;
+        int16_t usg = 0, inl = 0;
+        int32_t cmp = 0, tg = 0, fn = 0, ln = 0;
+        int32_t pidx = -1, cidx = -1, midx = -1;
+
+        if (!buf_read_str_alloc(b, &nm) ||
+            !buf_read_cell(b, &addr) || !buf_read_cell(b, &codeaddr) ||
+            !buf_read_u8(b, &vc) || !buf_read_u8(b, &id) ||
+            !buf_read_i16(b, &usg) || !buf_read_u8(b, &fl) ||
+            !buf_read_i32(b, &cmp) || !buf_read_i32(b, &tg) ||
+            !buf_read_i32(b, &fn) || !buf_read_i32(b, &ln) ||
+            !buf_read_i16(b, &inl) || !buf_read_str_alloc(b, &doc) ||
+            !buf_read_i32(b, &pidx) || !buf_read_i32(b, &cidx) || !buf_read_i32(b, &midx) ||
+            !buf_read_u8(b, &xkind)) {
+            free(nm); free(doc); return 0;
+        }
+        int64_t stk = 0; int32_t ti = 0, tf = 0, lidx = -1;
+        if (xkind == 1) { if (!buf_read_i32(b, &lidx)) { free(nm); free(doc); return 0; } }
+        else { if (!buf_read_i64(b, &stk) || !buf_read_i32(b, &ti) || !buf_read_i32(b, &tf)) { free(nm); free(doc); return 0; } }
+
+        if (!buf_read_u8(b, &dkind)) { free(nm); free(doc); return 0; }
+        constvalue_root *eroot = NULL;
+        cell arr_len = 0; int16_t arr_lvl = 0;
+        arginfo *parsed_arglist = NULL;
+        if (dkind == 0 || dkind == 1) {
+            int32_t acnt = 0;
+            int need_keep_args = (id == iFUNCTN && (usg & uNATIVE) != 0 && dkind == 1);
+            if (!buf_read_i32(b, &acnt) || acnt < 0 || acnt > 256) { free(nm); free(doc); return 0; }
+            if (dkind == 1) {
+                if (need_keep_args)
+                    parsed_arglist = (arginfo *)calloc((size_t)acnt + 1, sizeof(arginfo));
+                for (int a = 0; a < acnt; a++) {
+                    arginfo tmp_arg;
+                    arginfo *arg = parsed_arglist ? &parsed_arglist[a] : &tmp_arg;
+                    char *anm = NULL; uint8_t aid = 0, aus = 0, hasd = 0, issl = 0, isst = 0;
+                    int32_t nt = 0, nd = 0, dvt = 0;
+                    memset(&tmp_arg, 0, sizeof(tmp_arg));
+                    if (!buf_read_str_alloc(b, &anm) || !buf_read_u8(b, &aid) || !buf_read_u8(b, &aus) || !buf_read_i32(b, &nt)) { free(anm); free(nm); free(doc); return 0; }
+                    if (parsed_arglist && anm) { strncpy(arg->name, anm, sNAMEMAX); arg->name[sNAMEMAX] = '\0'; }
+                    free(anm);
+                    arg->ident = (char)aid; arg->usage = (char)aus; arg->numtags = nt;
+                    if (nt > 0) {
+                        int *tt = (int*)malloc((size_t)nt*sizeof(int));
+                        if (!tt || !buf_read(b, tt, (size_t)nt*sizeof(int))) { free(tt); free(nm); free(doc); return 0; }
+                        if (parsed_arglist) arg->tags = tt; else free(tt);
+                    }
+                    if (!buf_read_i32(b, &nd) || !buf_read(b, arg->dim, sizeof(arg->dim)) || !buf_read(b, arg->idxtag, sizeof(arg->idxtag)) ||
+                        !buf_read_u8(b, &hasd) || !buf_read_i32(b, &dvt) || !buf_read_u8(b, &issl) || !buf_read_u8(b, &isst)) { free(nm); free(doc); return 0; }
+                    arg->numdim = nd; arg->hasdefault = hasd; arg->defvalue_tag = dvt;
+                    arg->is_slice = (char)issl; arg->is_string = (char)isst;
+                    if (hasd) {
+                        if (aid == iARRAY || aid == iREFARRAY) {
+                            int32_t sz = 0, asz = 0; cell adr = 0; uint8_t hd = 0;
+                            if (!buf_read_i32(b, &sz) || !buf_read_i32(b, &asz) || !buf_read_cell(b, &adr) || !buf_read_u8(b, &hd)) { free(nm); free(doc); return 0; }
+                            arg->defvalue.array.size = sz; arg->defvalue.array.arraysize = asz; arg->defvalue.array.addr = adr;
+                            if (hd && sz > 0) {
+                                cell *dd = (cell*)malloc((size_t)sz*sizeof(cell));
+                                if (!dd || !buf_read(b, dd, (size_t)sz*sizeof(cell))) { free(dd); free(nm); free(doc); return 0; }
+                                if (parsed_arglist) arg->defvalue.array.data = dd; else free(dd);
+                            }
+                        } else if ((hasd & 0xC0) != 0) {
+                            char *sn = NULL; int16_t sl = 0;
+                            if (!buf_read_str_alloc(b, &sn) || !buf_read_i16(b, &sl)) { free(sn); free(nm); free(doc); return 0; }
+                            if (parsed_arglist) { arg->defvalue.size.symname = sn; arg->defvalue.size.level = sl; } else free(sn);
+                        } else {
+                            cell dv = 0;
+                            if (!buf_read_cell(b, &dv)) { free(nm); free(doc); return 0; }
+                            arg->defvalue.val = dv;
+                        }
+                    }
+                }
+            }
+        } else if (dkind == 2) {
+            eroot = (constvalue_root *)calloc(1, sizeof(constvalue_root));
+            int epres = 0;
+            if (!eroot || !read_constlist(b, eroot, &epres)) { free(nm); free(doc); return 0; }
+            if (!epres) { free(eroot); eroot = NULL; }
+        } else {
+            if (!buf_read_cell(b, &arr_len) || !buf_read_i16(b, &arr_lvl)) { free(nm); free(doc); return 0; }
+        }
+
+        constvalue_root *sroot = (constvalue_root *)calloc(1, sizeof(constvalue_root));
+        int spres = 0;
+        if (!sroot || !read_constlist(b, sroot, &spres)) { free(nm); free(doc); return 0; }
+        if (!spres) { free(sroot); sroot = NULL; }
+
+        int32_t rcnt = 0;
+        if (!buf_read_i32(b, &rcnt) || rcnt < 0 || rcnt > 100000) { free(nm); free(doc); return 0; }
+        for (int r = 0; r < rcnt; r++) {
+            int32_t ri = 0;
+            if (!buf_read_i32(b, &ri)) { free(nm); free(doc); return 0; }
+        }
+
+        /* Only re-insert symbols that delete_symbols(..., FALSE) actually deleted (non-uPREDEF constants, labels, non-predef natives) */
+        if (((id == iCONSTEXPR && (usg & uPREDEF) == 0) || id == iLABEL || (id == iFUNCTN && (usg & uNATIVE) != 0)) && (fl & flagPREDEF) == 0) {
+            symbol *sym = (symbol *)calloc(1, sizeof(symbol));
+            if (!sym) { free(nm); free(doc); return 0; }
+            if (nm) { strncpy(sym->name, nm, sNAMEMAX); sym->name[sNAMEMAX] = '\0'; }
+            sym->addr = addr; sym->codeaddr = codeaddr;
+            sym->vclass = (char)vc; sym->ident = (char)id;
+            sym->usage = (short)usg; sym->flags = (char)fl;
+            sym->compound = cmp; sym->tag = tg;
+            sym->fnumber = fn; sym->lnumber = ln;
+            sym->is_inline_func = inl; sym->documentation = doc; doc = NULL;
+            if (xkind == 1) sym->x.lib = get_const_by_index(&libname_tab, lidx);
+            else { sym->x.tags.index = ti; sym->x.tags.field = tf; }
+            if (dkind == 1) sym->dim.arglist = parsed_arglist;
+            else if (dkind == 2) sym->dim.enumlist = eroot;
+            else { sym->dim.array.length = arr_len; sym->dim.array.level = arr_lvl; }
+            sym->states = sroot; sroot = NULL;
+            sym->numrefers = 1;
+            sym->refer = (symbol **)calloc(1, sizeof(symbol *));
+            if (!sym->refer) { free(nm); return 0; }
+            tail->next = sym;
+            tail = sym;
+            sc_symbol_cache_add(sym);
+        } else {
+            free(doc);
+            if (eroot) { delete_consttable(eroot); free(eroot); }
+            if (sroot) { delete_consttable(sroot); free(sroot); }
+        }
+        free(nm);
+    }
+
+    if (g_pch_has_warn)
+        sc_set_warnstack_disable(g_pch_warn_disable, sizeof(g_pch_warn_disable));
+
+    pch_seek_pass1_checkpoint(inpf_org_handle, out_fline);
+    return 1;
+}
+
+void pch_seek_pass1_checkpoint(void *inpf_org_handle, int *out_fline)
+{
+    rewind((FILE *)inpf_org_handle);
+    {
+        char skipbuf[4096];
+        int ln;
+        for (ln = 0; ln < g_pch_cp_line; ln++) {
+            if (fgets(skipbuf, sizeof(skipbuf), (FILE *)inpf_org_handle) == NULL)
+                break;
+        }
+    }
+    if (out_fline)
+        *out_fline = g_pch_cp_line;
+    fnumber = g_pch_saved_fnumber;
+}
+
 void pch_restore_pass2_subst(void)
 {
     pch_buf_t *b = &g_pch_pass1_buf;
     uint32_t cnt = 0, i;
     if (!g_pch_loaded || b->data == NULL || g_pch_subst_offset == 0)
         return;
+    if (g_pch_has_warn)
+        sc_set_warnstack_disable(g_pch_warn_disable, sizeof(g_pch_warn_disable));
     b->pos = g_pch_subst_offset;
     if (!buf_read_u32(b, &cnt) || cnt > 200000) return;
     for (i = 0; i < cnt; i++) {

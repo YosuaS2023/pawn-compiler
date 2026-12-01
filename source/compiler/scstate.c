@@ -376,3 +376,40 @@ SC_FUNC int state_conflict_id(int listid1,int listid2)
   assert(ptgt!=NULL);
   return checkconflict(psrc,ptgt);
 }
+
+SC_FUNC void *sc_statelist_get_head(void)
+{
+  return statelist_tab.next;
+}
+
+SC_FUNC void sc_statelist_get_node(const void *node, const void **next_out,
+                                   int *fsa_out, int *listid_out,
+                                   const int **states_out, int *numstates_out)
+{
+  const statelist *sl = (const statelist *)node;
+  if (next_out)      *next_out = sl->next;
+  if (fsa_out)       *fsa_out = sl->fsa;
+  if (listid_out)    *listid_out = sl->listid;
+  if (states_out)    *states_out = sl->states;
+  if (numstates_out) *numstates_out = sl->numstates;
+}
+
+SC_FUNC void sc_statelist_append_raw(int fsa, int listid, const int *states, int numstates)
+{
+  statelist *sl, *tail;
+  sl = (statelist *)calloc(1, sizeof(statelist));
+  if (sl == NULL)
+    return;
+  sl->fsa = fsa;
+  sl->listid = listid;
+  sl->numstates = numstates;
+  if (numstates > 0 && states != NULL) {
+    sl->states = (int *)malloc((size_t)numstates * sizeof(int));
+    if (sl->states != NULL)
+      memcpy(sl->states, states, (size_t)numstates * sizeof(int));
+  }
+  tail = &statelist_tab;
+  while (tail->next != NULL)
+    tail = tail->next;
+  tail->next = sl;
+}

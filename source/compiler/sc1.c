@@ -624,16 +624,27 @@ int pc_compile(int argc, char *argv[])
     inpf=inpf_org;
     freading=TRUE;
     if (pch_is_loaded()) {
-      delete_symbols(&glbtab,0,TRUE,TRUE);
-      hashtable_term(&symbol_cache_ht);
-      hashtable_init(&symbol_cache_ht,sizeof(symbol *),(16384/3*2),NULL);
-      delete_consttable(&tagname_tab);
-      delete_consttable(&libname_tab);
-      delete_consttable(&sc_automaton_tab);
-      delete_consttable(&sc_state_tab);
-      delete_dbgstringtable();
-      delete_aliastable();
-      pch_restore_pass1_state(inpf_org,inpfname,&fline);
+      if (sc_parsenum==0) {
+        delete_symbols(&glbtab,0,TRUE,TRUE);
+        hashtable_term(&symbol_cache_ht);
+        hashtable_init(&symbol_cache_ht,sizeof(symbol *),(16384/3*2),NULL);
+        delete_consttable(&tagname_tab);
+        delete_consttable(&libname_tab);
+        delete_consttable(&sc_automaton_tab);
+        delete_consttable(&sc_state_tab);
+        state_deletetable();
+        delete_dbgstringtable();
+        delete_aliastable();
+        pch_restore_pass1_state(inpf_org,inpfname,&fline);
+      } else {
+        delete_consttable(&tagname_tab);
+        delete_consttable(&libname_tab);
+        delete_consttable(&sc_automaton_tab);
+        delete_consttable(&sc_state_tab);
+        delete_dbgstringtable();
+        delete_aliastable();
+        pch_restore_for_reparse(inpf_org,&fline);
+      }
       fcurrent=0;
       sc_reparse=FALSE;
       sc_status=statFIRST;
